@@ -56,6 +56,7 @@ import static com.cronutils.model.field.expression.FieldExpressionFactory.on;
 import static com.cronutils.model.field.expression.FieldExpressionFactory.questionMark;
 
 public class SchedulerResourceUtil {
+  private static final String SCHEDULER_VARIABLE_OVERRIDES_TRACKED = "kettleVariablesOverrideTracked";
 
   private static final Log logger = LogFactory.getLog( SchedulerResourceUtil.class );
 
@@ -243,6 +244,7 @@ public class SchedulerResourceUtil {
       convertedParameterMap.put( "directory", FilenameUtils.getPathNoEndSeparator( inputFileInfo.getPath() ) );
       String type = isTransformation( inputFileInfo.getName() ) ? "transformation" : "job";
       convertedParameterMap.put( type, FilenameUtils.getBaseName( inputFileInfo.getPath() ) );
+      convertedParameterMap.put( SCHEDULER_VARIABLE_OVERRIDES_TRACKED, "true" );
     } else {
       convertedParameterMap.putAll( parameterMap );
     }
