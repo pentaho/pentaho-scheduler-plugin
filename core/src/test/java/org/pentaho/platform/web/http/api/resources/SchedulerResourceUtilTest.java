@@ -66,6 +66,17 @@ import static org.mockito.Mockito.when;
 @RunWith( MockitoJUnitRunner.class )
 public class SchedulerResourceUtilTest {
 
+  @Test
+  public void loadPdiSchedulingMetadataHasProjectContextOverload() throws Exception {
+    assertNotNull( SchedulerResourceUtil.class.getDeclaredMethod(
+      "loadPdiSchedulingMetadata",
+      InputFileInfo.class,
+      Map.class,
+      Map.class,
+      Map.class,
+      boolean.class ) );
+  }
+
   @Mock JobScheduleRequest scheduleRequest;
   @Mock IScheduler scheduler;
   @Mock SimpleJobTrigger simple;

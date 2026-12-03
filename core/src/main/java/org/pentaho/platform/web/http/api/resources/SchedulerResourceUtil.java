@@ -203,7 +203,13 @@ public class SchedulerResourceUtil {
     Map<String, String> kettleParams = new HashMap<>();
     Map<String, String> kettleVars = new HashMap<>();
     Map<String, String> scheduleKettleVars = new HashMap<>();
-    boolean fallbackToOldBehavior = loadPdiSchedulingMetadata( inputFileInfo, kettleParams, kettleVars, isPvfs );
+    Object projectValue = parameterMap.get( "projectDir" );
+    if ( projectValue == null ) {
+      projectValue = parameterMap.get( "PROJECT_DIR" );
+    }
+    boolean fallbackToOldBehavior = projectValue == null
+      ? loadPdiSchedulingMetadata( inputFileInfo, kettleParams, kettleVars, isPvfs )
+      : loadPdiSchedulingMetadata( inputFileInfo, kettleParams, kettleVars, parameterMap, isPvfs );
 
     boolean paramsAdded = false;
     if ( pdiParameters != null ) {
@@ -262,12 +268,59 @@ public class SchedulerResourceUtil {
         return true;
       }
 
-      Map<String, String> loadedParams = isPvfs ? provider.getUserParameters( inputFileInfo.getFile() ) : provider.getUserParameters( inputFileInfo.getPath() );
+      Map<String, String> loadedParams = isPvfs
+        ? provider.getUserParameters( inputFileInfo.getFile() )
+        : provider.getUserParameters( inputFileInfo.getPath() );
       if ( loadedParams != null ) {
         kettleParams.putAll( loadedParams );
       }
 
-      Map<String, String> loadedVars = isPvfs ? provider.getVariables( inputFileInfo.getFile() ) : provider.getVariables( inputFileInfo.getPath() );
+      Map<String, String> loadedVars = isPvfs
+        ? provider.getVariables( inputFileInfo.getFile() )
+        : provider.getVariables( inputFileInfo.getPath() );
+      if ( loadedVars != null ) {
+        kettleVars.putAll( loadedVars );
+      }
+      return false;
+    } catch ( PluginBeanException e ) {
+      logger.error( "Failed to load PDI parameters/variables for path '" + inputFileInfo.getPath()
+        + "'. Falling back to old scheduling behavior.", e );
+      return true;
+    }
+  }
+
+  protected static boolean loadPdiSchedulingMetadata( InputFileInfo inputFileInfo, Map<String, String> kettleParams,
+                                                    Map<String, String> kettleVars,
+                                                    Map<String, Object> parameterMap, boolean isPvfs ) {
+    try {
+      IPdiContentProvider provider = getPdiContentProvider();
+      if ( provider == null ) {
+        return true;
+      }
+
+      Map<String, String> loadedParams = isPvfs
+        ? provider.getUserParameters( inputFileInfo.getFile() )
+        : provider.getUserParameters( inputFileInfo.getPath() );
+      if ( loadedParams != null ) {
+        kettleParams.putAll( loadedParams );
+      }
+
+      Object projectValue = parameterMap == null ? null : parameterMap.get( "projectDir" );
+      if ( projectValue == null && parameterMap != null ) {
+        projectValue = parameterMap.get( "PROJECT_DIR" );
+      }
+      String projectDir = projectValue == null ? null : projectValue.toString();
+
+      Map<String, String> loadedVars;
+      if ( projectDir == null ) {
+        loadedVars = isPvfs
+          ? provider.getVariables( inputFileInfo.getFile() )
+          : provider.getVariables( inputFileInfo.getPath() );
+      } else {
+        loadedVars = isPvfs
+          ? provider.getVariables( inputFileInfo.getFile(), projectDir )
+          : provider.getVariables( inputFileInfo.getPath(), projectDir );
+      }
       if ( loadedVars != null ) {
         kettleVars.putAll( loadedVars );
       }
