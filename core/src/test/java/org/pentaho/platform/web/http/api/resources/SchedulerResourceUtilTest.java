@@ -66,6 +66,17 @@ import static org.mockito.Mockito.when;
 @RunWith( MockitoJUnitRunner.class )
 public class SchedulerResourceUtilTest {
 
+  @Test
+  public void loadPdiSchedulingMetadataHasProjectContextOverload() throws Exception {
+    assertNotNull( SchedulerResourceUtil.class.getDeclaredMethod(
+      "loadPdiSchedulingMetadata",
+      InputFileInfo.class,
+      Map.class,
+      Map.class,
+      Map.class,
+      boolean.class ) );
+  }
+
   @Mock JobScheduleRequest scheduleRequest;
   @Mock IScheduler scheduler;
   @Mock SimpleJobTrigger simple;
@@ -358,7 +369,8 @@ public class SchedulerResourceUtilTest {
     HashMap<String, String> pdiParams = new HashMap<>();
     pdiParams.put( "pdiParam", "pdiParamValue" );
     HashMap<String, Object> result = SchedulerResourceUtil.handlePDIScheduling( inputFileInfo, params, pdiParams, false );
-    assertEquals( params.size() + 4, result.size() );
+    assertEquals( params.size() + 5, result.size() );
+    assertEquals( "true", result.get( "kettleVariablesOverrideTracked" ) );
     assertEquals( "transform", result.get( "transformation" ) );
     assertEquals( "home/me", result.get( "directory" ) );
     assertNotNull( result.get( "variables" ) );
@@ -380,7 +392,7 @@ public class SchedulerResourceUtilTest {
     when( inputFileInfo.getName() ).thenReturn( "job.kjb" );
     when( inputFileInfo.getPath() ).thenReturn( "/home/me/job.kjb" );
     HashMap<String, Object> result = SchedulerResourceUtil.handlePDIScheduling( inputFileInfo, params, null, false );
-    assertEquals( params.size() + 4, result.size() );
+    assertEquals( params.size() + 5, result.size() );
     Map<String, String> resultPdiMap = (HashMap<String, String>) result.get( ScheduleExportUtil.RUN_PARAMETERS_KEY );
     assertEquals( "value1", resultPdiMap.get( "test1" ) );
     assertEquals( "value2", resultPdiMap.get( "test2" ) );
@@ -410,7 +422,7 @@ public class SchedulerResourceUtilTest {
       schedulerResourceUtilMockedStatic.when( () -> SchedulerResourceUtil.loadPdiSchedulingMetadata( any(), any(), any(), anyBoolean() ) ).thenCallRealMethod();
       result = SchedulerResourceUtil.handlePDIScheduling( inputFileInfo, params, null, false );
     }
-    assertEquals( params.size() + 4, result.size() );
+    assertEquals( params.size() + 5, result.size() );
     Map<String, String> resultPdiMap = (HashMap<String, String>) result.get( ScheduleExportUtil.RUN_PARAMETERS_KEY );
     assertEquals( "value1", resultPdiMap.get( "test1" ) );
     assertEquals( "value2", resultPdiMap.get( "test2" ) );
@@ -428,7 +440,8 @@ public class SchedulerResourceUtilTest {
     pdiParams.put( "pdiParam", "pdiParamValue" );
 
     HashMap<String, Object> result = SchedulerResourceUtil.handlePDIScheduling( inputFileInfo, params, pdiParams, false );
-    assertEquals( params.size() + 4, result.size() );
+    assertEquals( params.size() + 5, result.size() );
+    assertEquals( "true", result.get( "kettleVariablesOverrideTracked" ) );
     assertEquals( "job", result.get( "job" ) );
     assertEquals( "home/me", result.get( "directory" ) );
     assertNotNull( result.get( "variables" ) );
@@ -446,6 +459,40 @@ public class SchedulerResourceUtilTest {
 
     HashMap<String, Object> result = SchedulerResourceUtil.handlePDIScheduling( inputFileInfo, params, pdiParams, false );
     assertEquals( params.size() + pdiParams.size() + 1, result.size() );
+    assertNull( result.get( "kettleVariablesOverrideTracked" ) );
+  }
+
+  @Test
+  public void testHandlePdiScheduling_explicitAndEmptyVariableOverrides() {
+    HashMap<String, Object> params = new HashMap<>();
+    params.put( "CustomVar", "/data/custom" );
+    params.put( "EmptyVar", "" );
+    when( inputFileInfo.getName() ).thenReturn( "transform.ktr" );
+    when( inputFileInfo.getPath() ).thenReturn( "/home/me/transform.ktr" );
+
+    IPdiContentProvider provider = mock( IPdiContentProvider.class );
+    HashMap<String, String> variables = new HashMap<>();
+    variables.put( "CustomVar", "/data/default" );
+    variables.put( "EmptyVar", "/empty/default" );
+    variables.put( "OmittedVar", "/omitted/default" );
+    when( provider.getVariables( inputFileInfo.getPath() ) ).thenReturn( variables );
+
+    try ( MockedStatic<SchedulerResourceUtil> scheduler =
+            mockStatic( SchedulerResourceUtil.class, Mockito.CALLS_REAL_METHODS ) ) {
+      scheduler.when( SchedulerResourceUtil::getPdiContentProvider ).thenReturn( provider );
+
+      HashMap<String, Object> result =
+        SchedulerResourceUtil.handlePDIScheduling( inputFileInfo, params, null, false );
+
+      assertEquals( "/data/custom", result.get( "CustomVar" ) );
+      assertEquals( "", result.get( "EmptyVar" ) );
+      assertEquals( "", result.get( "OmittedVar" ) );
+      Map<String, String> manifest = (Map<String, String>) result.get( "variables" );
+      assertEquals( "", manifest.get( "CustomVar" ) );
+      assertEquals( "", manifest.get( "EmptyVar" ) );
+      assertEquals( "", manifest.get( "OmittedVar" ) );
+      assertEquals( "true", result.get( "kettleVariablesOverrideTracked" ) );
+    }
   }
 
   @Test
@@ -505,7 +552,7 @@ public class SchedulerResourceUtilTest {
 
       result = SchedulerResourceUtil.handlePDIScheduling( inputFileInfo, params, pdiParams, true );
     }
-    assertEquals( params.size() + 4, result.size() );
+    assertEquals( params.size() + 5, result.size() );
     assertEquals( "transform", result.get( "transformation" ) );
     assertEquals( "home/me", result.get( "directory" ) );
     assertEquals( "pdiParamValue", ( (HashMap) result.get( ScheduleExportUtil.RUN_PARAMETERS_KEY ) ).get(

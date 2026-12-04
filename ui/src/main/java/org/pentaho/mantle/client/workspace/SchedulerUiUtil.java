@@ -43,6 +43,7 @@ public class SchedulerUiUtil {
     "htmlProportionalWidth",
     "job",
     "jobName",
+    "kettleVariablesOverrideTracked",
     "lineage-id",
     "logLevel",
     "maximum-query-limit",

@@ -14,6 +14,7 @@
 
 package org.pentaho.mantle.client.workspace;
 
+import com.google.gwt.core.client.JsArray;
 import com.google.gwt.json.client.JSONArray;
 import com.google.gwt.json.client.JSONObject;
 import com.google.gwt.json.client.JSONString;
@@ -23,6 +24,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import java.util.Map;
+import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -33,6 +35,45 @@ import static org.mockito.Mockito.when;
 
 @RunWith( GwtMockitoTestRunner.class )
 public class SchedulerUiUtilTest {
+  @Test
+  public void getFilteredJobParams_excludesOverrideTrackingKey() {
+    JsJob job = createJobWithParams(
+      "kettleVariablesOverrideTracked", "VariableTest", "directory" );
+
+    List<JsJobParam> result = SchedulerUiUtil.getFilteredJobParams( job, true );
+
+    assertEquals( 1, result.size() );
+    assertEquals( "VariableTest", result.get( 0 ).getName() );
+  }
+
+  @Test
+  public void getFilteredJobParams_respectsHideInternalVariablesFlag() {
+    JsJob job = createJobWithParams(
+      "kettleVariablesOverrideTracked", "VariableTest", "Internal.Job.Name" );
+
+    List<JsJobParam> hidden = SchedulerUiUtil.getFilteredJobParams( job, true );
+    List<JsJobParam> shown = SchedulerUiUtil.getFilteredJobParams( job, false );
+
+    assertEquals( 1, hidden.size() );
+    assertEquals( "VariableTest", hidden.get( 0 ).getName() );
+    assertEquals( 2, shown.size() );
+    assertTrue( shown.stream().anyMatch( param -> "Internal.Job.Name".equals( param.getName() ) ) );
+  }
+
+  private JsJob createJobWithParams( String... names ) {
+    JsArray<JsJobParam> params = mock( JsArray.class );
+    when( params.length() ).thenReturn( names.length );
+    for ( int i = 0; i < names.length; i++ ) {
+      JsJobParam param = mock( JsJobParam.class );
+      when( param.getName() ).thenReturn( names[i] );
+      when( param.getValue() ).thenReturn( names[i] + "Value" );
+      when( params.get( i ) ).thenReturn( param );
+    }
+    JsJob job = mock( JsJob.class );
+    when( job.getJobParams() ).thenReturn( params );
+    return job;
+  }
+
   @Test( expected = IllegalArgumentException.class )
   public void getMapFromJSONResponseNullObject() {
     SchedulerUiUtil.getMapFromJSONResponse( null, "key" );
