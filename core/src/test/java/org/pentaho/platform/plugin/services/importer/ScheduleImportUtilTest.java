@@ -12,12 +12,10 @@
 package org.pentaho.platform.plugin.services.importer;
 
 import jakarta.ws.rs.core.Response;
-import org.apache.commons.io.FilenameUtils;
 import org.apache.commons.logging.Log;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
-import org.mockito.ArgumentMatcher;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -31,9 +29,11 @@ import org.pentaho.platform.api.scheduler2.IScheduler;
 import org.pentaho.platform.api.scheduler2.ISchedulerResource;
 import org.pentaho.platform.api.scheduler2.ISimpleJobTrigger;
 import org.pentaho.platform.api.scheduler2.JobState;
+import org.pentaho.platform.api.scheduler2.SchedulerException;
 import org.pentaho.platform.api.scheduler2.SimpleJobTrigger;
 import org.pentaho.platform.engine.core.system.PentahoSystem;
 import org.pentaho.platform.plugin.services.importexport.ImportSession;
+import org.pentaho.platform.plugin.services.messages.Messages;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -41,8 +41,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -52,6 +54,19 @@ public class ScheduleImportUtilTest {
   private ISchedulerResource mockSchedulerResource;
   private IJobRequest mockJobRequest;
   private Log mockLogger;
+
+  /**
+   * Resolved once from the bundle so that rewording the message cannot break the test for a non-functional reason.
+   * <p>
+   * The key lives in the {@code pentaho-platform} message bundle that backs {@code SolutionImportHandler.*}, not in
+   * this repository, so {@link #restartFailedMessageResolves()} pins the resolution: {@code MessageUtil} degrades a
+   * missing key to {@code !key!} instead of throwing, which would otherwise leave the restart-failure line
+   * unreadable in the restore log while every assertion below still passed.
+   */
+  private static final String LINEAGE_ID = "lineage-123";
+  private static final String RESTART_FAILED_KEY = "SolutionImportHandler.ERROR_0002_SCHEDULER_RESTART_FAILED";
+  private static final String EXPECTED_RESTART_FAILED_MESSAGE =
+    Messages.getInstance().getString( RESTART_FAILED_KEY );
 
   @Before
   public void setUp() {
@@ -97,7 +112,7 @@ public class ScheduleImportUtilTest {
   // ========== doImport tests ==========
 
   @Test
-  public void testDoImport_emptyScheduleList() throws Exception {
+  public void testDoImport_emptyScheduleList() {
     TestableScheduleImportUtil scheduleImportUtil = new TestableScheduleImportUtil( new ArrayList<>() );
 
     try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
@@ -113,7 +128,7 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testDoImport_nullScheduleList() throws Exception {
+  public void testDoImport_nullScheduleList() {
     TestableScheduleImportUtil scheduleImportUtil = new TestableScheduleImportUtil( null );
 
     try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
@@ -128,7 +143,7 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testDoImport_successfulScheduleCreation() throws Exception {
+  public void testDoImport_successfulScheduleCreation() {
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
     scheduleRequest.setInputFile( "/home/admin/test.prpt" );
     scheduleRequest.setOutputFile( "/home/admin/test.*" );
@@ -159,7 +174,7 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testDoImport_responseNotOk_logsError() throws Exception {
+  public void testDoImport_responseNotOk_logsError() {
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
     scheduleRequest.setInputFile( "/home/admin/test.prpt" );
     scheduleRequest.setOutputFile( "/home/admin/test.*" );
@@ -188,7 +203,7 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testDoImport_responseOkButEntityNull_doesNotAddToSession() throws Exception {
+  public void testDoImport_responseOkButEntityNull_doesNotAddToSession() {
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
     scheduleRequest.setInputFile( "/home/admin/test.prpt" );
     scheduleRequest.setOutputFile( "/home/admin/test.*" );
@@ -215,7 +230,180 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testDoImport_overwriteExistingJob_removesAndReCreates() throws Exception {
+  public void testDoImport_restartsSchedulerWhenImportFails() {
+    FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
+    scheduleRequest.setInputFile( "/home/admin/test.prpt" );
+    scheduleRequest.setOutputFile( "/home/admin/test.*" );
+    scheduleRequest.setJobName( "TestJob" );
+    RuntimeException importFailure = new RuntimeException( "session expired" );
+    when( mockSchedulerResource.getJobsList() ).thenThrow( importFailure );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The import failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( importFailure, thrown );
+      }
+
+      verify( mockSchedulerResource ).pause();
+      verify( mockSchedulerResource ).start();
+    }
+  }
+
+  /**
+   * Guards BISERVER-15532 R1: a failure to restart the scheduler must never replace the in-flight import failure,
+   * including when that failure is not a {@link RuntimeException}. It is attached as a suppressed exception instead.
+   */
+  @Test
+  public void testDoImport_restartFailureDoesNotMaskImportFailure() {
+    FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
+    scheduleRequest.setInputFile( "/home/admin/test.prpt" );
+    scheduleRequest.setOutputFile( "/home/admin/test.*" );
+    scheduleRequest.setJobName( "TestJob" );
+    Error importFailure = new Error( "session expired" );
+    RuntimeException restartFailure = new RuntimeException( "scheduler cannot be restarted" );
+    when( mockSchedulerResource.getJobsList() ).thenThrow( importFailure );
+    doThrow( restartFailure ).when( mockSchedulerResource ).start();
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The original import failure was expected" );
+      } catch ( Error thrown ) {
+        Assert.assertSame( importFailure, thrown );
+        Assert.assertEquals( 1, thrown.getSuppressed().length );
+        Assert.assertSame( restartFailure, thrown.getSuppressed()[ 0 ] );
+      }
+
+      verify( mockSchedulerResource ).pause();
+      verify( mockSchedulerResource ).start();
+    }
+  }
+
+  @Test
+  public void testDoImport_restartErrorDoesNotMaskImportFailure() {
+    // The restart guard must catch Throwable for the same reason the import guard does: an Error raised while
+    // restarting the scheduler must not replace the failure that is already propagating.
+    FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
+    scheduleRequest.setInputFile( "/home/admin/test.prpt" );
+    scheduleRequest.setOutputFile( "/home/admin/test.*" );
+    scheduleRequest.setJobName( "TestJob" );
+    RuntimeException importFailure = new RuntimeException( "session expired" );
+    Error restartFailure = new Error( "scheduler cannot be restarted" );
+    when( mockSchedulerResource.getJobsList() ).thenThrow( importFailure );
+    doThrow( restartFailure ).when( mockSchedulerResource ).start();
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The original import failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( importFailure, thrown );
+        Assert.assertEquals( 1, thrown.getSuppressed().length );
+        Assert.assertSame( restartFailure, thrown.getSuppressed()[ 0 ] );
+      }
+
+      verify( mockSchedulerResource ).pause();
+      verify( mockSchedulerResource ).start();
+    }
+  }
+
+  @Test
+  public void testDoImport_restartFailureLoggingFailureDoesNotMaskImportFailure() {
+    // The import log can itself be unusable in exactly this failure sequence. Reporting the restart failure must
+    // therefore never be able to throw out of the finally block and replace the in-flight import failure.
+    FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
+    scheduleRequest.setInputFile( "/home/admin/test.prpt" );
+    scheduleRequest.setOutputFile( "/home/admin/test.*" );
+    scheduleRequest.setJobName( "TestJob" );
+    RuntimeException importFailure = new RuntimeException( "session expired" );
+    RuntimeException restartFailure = new RuntimeException( "scheduler cannot be restarted" );
+    RuntimeException loggingFailure = new RuntimeException( "restore log is closed" );
+    when( mockSchedulerResource.getJobsList() ).thenThrow( importFailure );
+    doThrow( restartFailure ).when( mockSchedulerResource ).start();
+    doThrow( loggingFailure ).when( mockLogger )
+      .error( ArgumentMatchers.anyString(), ArgumentMatchers.any( Throwable.class ) );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The original import failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( importFailure, thrown );
+        Assert.assertEquals( 1, thrown.getSuppressed().length );
+        Assert.assertSame( restartFailure, thrown.getSuppressed()[ 0 ] );
+        // The logging failure is attached to the restart failure rather than being allowed to escape.
+        Assert.assertEquals( 1, restartFailure.getSuppressed().length );
+        Assert.assertSame( loggingFailure, restartFailure.getSuppressed()[ 0 ] );
+      }
+
+      verify( mockSchedulerResource ).pause();
+      verify( mockSchedulerResource ).start();
+    }
+  }
+
+  @Test
+  public void restartFailedMessageResolves() {
+    // Guards the cross-repository dependency: the key is defined in pentaho-platform, so an unpublished or older
+    // pentaho-platform-extensions jar would make ScheduleImportUtil log the raw key into the restore log.
+    Assert.assertNotEquals( "!" + RESTART_FAILED_KEY + "!", EXPECTED_RESTART_FAILED_MESSAGE );
+  }
+
+  @Test
+  public void testDoImport_successLoggingFailureDoesNotFailTheImport() {
+    // Only schedulerResource.start() belongs under the restart guard. If the restart succeeds and merely reporting it
+    // fails, the import must still succeed and must not be reported as a scheduler restart failure.
+    FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
+    scheduleRequest.setInputFile( "/home/admin/test.prpt" );
+    scheduleRequest.setOutputFile( "/home/admin/test.*" );
+    scheduleRequest.setJobName( "TestJob" );
+    doThrow( new RuntimeException( "restore log is closed" ) ).when( mockLogger )
+      .debug( ArgumentMatchers.contains( "Successfully started the scheduler" ) );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      // Must not throw: the scheduler really was restarted.
+      scheduleImportUtil.doImport( createImportContext( true, false ) );
+
+      verify( mockSchedulerResource ).pause();
+      verify( mockSchedulerResource ).start();
+      // The restart succeeded, so it must never be reported as a restart failure.
+      verify( mockLogger, never() ).error( ArgumentMatchers.eq( EXPECTED_RESTART_FAILED_MESSAGE ),
+        ArgumentMatchers.any( Throwable.class ) );
+    }
+  }
+
+  @Test
+  public void testDoImport_overwriteExistingJob_removesAndReCreates() {
     String lineageId = "lineage-123";
 
     // Set up a schedule request with a lineage-id parameter
@@ -266,7 +454,7 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testDoImport_existingJobNoOverwrite_skipsJob() throws Exception {
+  public void testDoImport_existingJobNoOverwrite_skipsJob() {
     String lineageId = "lineage-123";
 
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
@@ -308,7 +496,7 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testDoImport_failsToCreateSchedule_noSpace_logsError() throws Exception {
+  public void testDoImport_failsToCreateSchedule_noSpace_logsError() {
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
     scheduleRequest.setInputFile( "/home/admin/scheduledTransform.ktr" );
     scheduleRequest.setOutputFile( "/home/admin/scheduledTransform*" );
@@ -319,8 +507,9 @@ public class ScheduleImportUtilTest {
 
     TestableScheduleImportUtil scheduleImportUtil = new TestableScheduleImportUtil( scheduleList );
 
+    RuntimeException scheduleCreationFailure = new RuntimeException( "error creating schedule" );
     when( mockSchedulerResource.createJob( ArgumentMatchers.any( IJobScheduleRequest.class ) ) )
-      .thenThrow( new RuntimeException( "error creating schedule" ) );
+      .thenThrow( scheduleCreationFailure );
 
     try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
       stubPentahoSystem( pentahoSystemMock );
@@ -329,13 +518,13 @@ public class ScheduleImportUtilTest {
       scheduleImportUtil.doImport( ctx );
 
       verify( mockLogger ).error( ArgumentMatchers.argThat(
-        ( String msg ) -> msg.contains( "TestJob" ) ) );
+        ( String msg ) -> msg.contains( "TestJob" ) ), ArgumentMatchers.same( scheduleCreationFailure ) );
       Assert.assertEquals( 0, ImportSession.getSession().getImportedScheduleJobIds().size() );
     }
   }
 
   @Test
-  public void testDoImport_failsWithSpace_retriesWithUnderscores() throws Exception {
+  public void testDoImport_failsWithSpace_retriesWithUnderscores() {
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
     scheduleRequest.setInputFile( "/home/admin/scheduled Transform.ktr" );
     scheduleRequest.setOutputFile( "/home/admin/scheduled Transform*" );
@@ -350,9 +539,7 @@ public class ScheduleImportUtilTest {
     List<String> capturedInputFiles = new ArrayList<>();
     List<String> capturedOutputFiles = new ArrayList<>();
 
-    Response mockResponse = mock( Response.class );
-    when( mockResponse.getStatus() ).thenReturn( Response.Status.OK.getStatusCode() );
-    when( mockResponse.getEntity() ).thenReturn( "job-id-retry" );
+    Response mockResponse = newResponse( Response.Status.OK, "job-id-retry" );
 
     // First call (with spaces) throws, second call (with underscores) succeeds.
     // Use an Answer to snapshot the file paths at each invocation time.
@@ -391,8 +578,547 @@ public class ScheduleImportUtilTest {
     }
   }
 
+  // ========== Regression guards for the doImport refactoring (BISERVER-15532) ==========
+
+  private static FakeJobScheduleRequest newScheduleRequest( String inputFile, String outputFile ) {
+    FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
+    scheduleRequest.setInputFile( inputFile );
+    scheduleRequest.setOutputFile( outputFile );
+    scheduleRequest.setJobName( "TestJob" );
+    return scheduleRequest;
+  }
+
+  private static Response newResponse( Response.Status status, Object entity ) {
+    Response response = mock( Response.class );
+    when( response.getStatus() ).thenReturn( status.getStatusCode() );
+    when( response.getEntity() ).thenReturn( entity );
+    return response;
+  }
+
+  private static IJob newExistingJob( String jobId, String lineageId ) {
+    IJob job = mock( IJob.class );
+    Map<String, Object> jobParams = new HashMap<>();
+    jobParams.put( "lineage-id", lineageId );
+    when( job.getJobParams() ).thenReturn( jobParams );
+    when( job.getJobId() ).thenReturn( jobId );
+    return job;
+  }
+
+  private static void setLineageId( FakeJobScheduleRequest scheduleRequest ) {
+    IJobScheduleParam param = mock( IJobScheduleParam.class );
+    when( param.getName() ).thenReturn( "lineage-id" );
+    when( param.getValue() ).thenReturn( LINEAGE_ID );
+    scheduleRequest.setJobParameters( Collections.singletonList( param ) );
+  }
+
   @Test
-  public void testDoImport_performingRestore_logsMessages() throws Exception {
+  public void testDoImport_restartFailureAfterSuccessfulImportIsLoggedAndPropagated() {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-123" );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( okResponse );
+    RuntimeException restartFailure = new RuntimeException( "scheduler cannot be restarted" );
+    doThrow( restartFailure ).when( mockSchedulerResource ).start();
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The restart failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( restartFailure, thrown );
+        Assert.assertEquals( 0, thrown.getSuppressed().length );
+      }
+
+      verify( mockLogger ).error( EXPECTED_RESTART_FAILED_MESSAGE, restartFailure );
+      verify( mockLogger, never() ).debug( "Successfully started the scheduler" );
+      Assert.assertTrue( ImportSession.getSession().getImportedScheduleJobIds().contains( "job-id-123" ) );
+    }
+  }
+
+  @Test
+  public void testDoImport_loggerRethrowingTheRestartFailureDoesNotSelfSuppress() {
+    // A logger that rethrows the very exception it was given must not trigger restartFailure.addSuppressed(itself),
+    // which would throw IllegalArgumentException and replace the restart failure.
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-123" );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( okResponse );
+    RuntimeException restartFailure = new RuntimeException( "scheduler cannot be restarted" );
+    doThrow( restartFailure ).when( mockSchedulerResource ).start();
+    doThrow( restartFailure ).when( mockLogger ).error( EXPECTED_RESTART_FAILED_MESSAGE, restartFailure );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The restart failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( restartFailure, thrown );
+        Assert.assertEquals( 0, thrown.getSuppressed().length );
+      }
+    }
+  }
+
+  // ========== PR #422 review: scheduler restart guarantees ==========
+
+  @Test
+  public void testDoImport_pausedLoggingFailureStillRestartsTheScheduler() {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    RuntimeException loggingFailure = new RuntimeException( "restore log is closed" );
+    doThrow( loggingFailure ).when( mockLogger ).debug( "Successfully paused the scheduler" );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The logging failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( loggingFailure, thrown );
+      }
+
+      verify( mockSchedulerResource ).pause();
+      verify( mockSchedulerResource ).start();
+    }
+  }
+
+  @Test
+  public void testDoImport_pauseFailingAfterPausingStillRestartsTheScheduler() throws SchedulerException {
+    // SchedulerService.pause() reads the status back after pausing, so it can fail once the scheduler is paused.
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    RuntimeException pauseFailure = new RuntimeException( "failed to get the scheduler status" );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
+    doThrow( pauseFailure ).when( mockSchedulerResource ).pause();
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The pause failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( pauseFailure, thrown );
+        Assert.assertEquals( 0, thrown.getSuppressed().length );
+      }
+
+      verify( mockScheduler ).start();
+      verify( mockSchedulerResource, never() ).createJob( ArgumentMatchers.any( IJobScheduleRequest.class ) );
+      verify( mockLogger ).debug( "Successfully started the scheduler" );
+    }
+  }
+
+  @Test
+  public void testDoImport_pauseFailureWithUnknownStatusUsesTheAuthorizedRestart() {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    RuntimeException pauseFailure = new RuntimeException( "failed to get the scheduler status" );
+    doThrow( pauseFailure ).when( mockSchedulerResource ).pause();
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( false, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The pause failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( pauseFailure, thrown );
+      }
+
+      verify( mockSchedulerResource ).start();
+    }
+  }
+
+  @Test
+  public void testDoImport_runningSchedulerIsRestartedDirectlyAndVerified() throws SchedulerException {
+    // Restarting through IScheduler does not depend on the caller still being authorized to schedule.
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-123" );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( okResponse );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( true, false ) );
+
+      verify( mockSchedulerResource ).pause();
+      verify( mockScheduler ).start();
+      verify( mockSchedulerResource, never() ).start();
+      verify( mockLogger ).debug( "Successfully started the scheduler" );
+    }
+  }
+
+  @Test
+  public void testDoImport_restartThatLeavesTheSchedulerPausedIsReported() throws SchedulerException {
+    // Mirrors SchedulerService.start() skipping the restart: the call returns but the scheduler stays paused.
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-123" );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( okResponse );
+    when( mockScheduler.getStatus() )
+      .thenReturn( IScheduler.SchedulerStatus.RUNNING )
+      .thenReturn( IScheduler.SchedulerStatus.PAUSED );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "A scheduler left paused was expected to fail the import" );
+      } catch ( IllegalStateException thrown ) {
+        Assert.assertEquals( "The scheduler is PAUSED after being restarted", thrown.getMessage() );
+        verify( mockLogger ).error( EXPECTED_RESTART_FAILED_MESSAGE, thrown );
+      }
+
+      verify( mockLogger, never() ).debug( "Successfully started the scheduler" );
+    }
+  }
+
+  @Test
+  public void testDoImport_directRestartFailureIsAttachedToTheImportFailure() throws SchedulerException {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    RuntimeException importFailure = new RuntimeException( "session expired" );
+    SchedulerException startFailure = new SchedulerException( "quartz cannot start" );
+    when( mockSchedulerResource.getJobsList() ).thenThrow( importFailure );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
+    doThrow( startFailure ).when( mockScheduler ).start();
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The import failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( importFailure, thrown );
+        Assert.assertEquals( 1, thrown.getSuppressed().length );
+        Assert.assertSame( startFailure, thrown.getSuppressed()[ 0 ].getCause() );
+      }
+
+      verify( mockSchedulerResource, never() ).start();
+    }
+  }
+
+  @Test
+  public void testDoImport_unknownSchedulerStatusFallsBackToTheAuthorizedRestart() throws SchedulerException {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-123" );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( okResponse );
+    when( mockScheduler.getStatus() ).thenThrow( new SchedulerException( "status unavailable" ) );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( false, false ) );
+
+      verify( mockSchedulerResource ).start();
+      verify( mockScheduler, never() ).start();
+    }
+  }
+
+  @Test
+  public void testDoImport_sharedImportAndRestartFailureIsNotSelfSuppressed() {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    RuntimeException sharedFailure = new RuntimeException( "session expired" );
+    when( mockSchedulerResource.getJobsList() ).thenThrow( sharedFailure );
+    doThrow( sharedFailure ).when( mockSchedulerResource ).start();
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "The shared failure was expected" );
+      } catch ( RuntimeException thrown ) {
+        Assert.assertSame( sharedFailure, thrown );
+        Assert.assertEquals( 0, thrown.getSuppressed().length );
+      }
+
+      verify( mockLogger ).error( EXPECTED_RESTART_FAILED_MESSAGE, sharedFailure );
+    }
+  }
+
+  @Test
+  public void testDoImport_nullJobsList_createsJob() {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    setLineageId( scheduleRequest );
+    when( mockSchedulerResource.getJobsList() ).thenReturn( null );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-123" );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( okResponse );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( false, true ) );
+
+      verify( mockSchedulerResource, never() ).removeJob( ArgumentMatchers.any( IJobRequest.class ) );
+      verify( mockSchedulerResource ).createJob( scheduleRequest );
+      Assert.assertEquals( 1, ImportSession.getSession().getImportedScheduleJobIds().size() );
+    }
+  }
+
+  @Test
+  public void testDoImport_requestWithoutLineageId_neverMatchesExistingJobs() {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    IJob existingJob = newExistingJob( "existing-job-id", LINEAGE_ID );
+    when( mockSchedulerResource.getJobsList() ).thenReturn( Collections.singletonList( existingJob ) );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-123" );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( okResponse );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( false, true ) );
+
+      verify( mockSchedulerResource, never() ).removeJob( ArgumentMatchers.any( IJobRequest.class ) );
+      verify( mockSchedulerResource ).createJob( scheduleRequest );
+    }
+  }
+
+  @Test
+  public void testDoImport_differentLineageId_isNeitherRemovedNorSkipped() {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    setLineageId( scheduleRequest );
+    IJob existingJob = newExistingJob( "existing-job-id", "lineage-other" );
+    when( mockSchedulerResource.getJobsList() ).thenReturn( Collections.singletonList( existingJob ) );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-123" );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( okResponse );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( false, false ) );
+
+      verify( mockSchedulerResource, never() ).removeJob( ArgumentMatchers.any( IJobRequest.class ) );
+      verify( mockSchedulerResource ).createJob( scheduleRequest );
+    }
+  }
+
+  @Test
+  public void testDoImport_overwriteDuringRestore_removesOnlyTheFirstMatchingJobAndLogsIt() {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    setLineageId( scheduleRequest );
+    IJob firstMatch = newExistingJob( "first-job-id", LINEAGE_ID );
+    IJob secondMatch = newExistingJob( "second-job-id", LINEAGE_ID );
+    List<IJob> existingJobs = new ArrayList<>();
+    existingJobs.add( firstMatch );
+    existingJobs.add( secondMatch );
+    when( mockSchedulerResource.getJobsList() ).thenReturn( existingJobs );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-123" );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( okResponse );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( true, true ) );
+
+      verify( mockJobRequest ).setJobId( "first-job-id" );
+      verify( mockJobRequest, never() ).setJobId( "second-job-id" );
+      verify( mockSchedulerResource ).removeJob( mockJobRequest );
+      verify( mockLogger ).debug( ArgumentMatchers.contains( "already exists and overwrite flag is set to true" ) );
+      verify( mockSchedulerResource ).createJob( scheduleRequest );
+    }
+  }
+
+  @Test
+  public void testDoImport_existingJobIsRemovedBeforeAnInvalidTriggerSkipsTheSchedule() {
+    // The overwrite removal happens before the trigger is validated, exactly as before the refactoring.
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    setLineageId( scheduleRequest );
+    SimpleJobTrigger invalidTrigger = new SimpleJobTrigger();
+    invalidTrigger.setRepeatInterval( 0 );
+    invalidTrigger.setRepeatCount( 0 );
+    invalidTrigger.setUiPassParam( "SECONDS" );
+    scheduleRequest.setSimpleJobTrigger( invalidTrigger );
+    IJob existingJob = newExistingJob( "existing-job-id", LINEAGE_ID );
+    when( mockSchedulerResource.getJobsList() ).thenReturn( Collections.singletonList( existingJob ) );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( false, true ) );
+
+      verify( mockSchedulerResource ).removeJob( mockJobRequest );
+      verify( mockSchedulerResource, never() ).createJob( ArgumentMatchers.any( IJobScheduleRequest.class ) );
+    }
+  }
+
+  @Test
+  public void testDoImport_responseNotOkWithoutEntity_logsErrorWithEmptyReason() {
+    FakeJobScheduleRequest scheduleRequest = newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" );
+    Response errorResponse = newResponse( Response.Status.INTERNAL_SERVER_ERROR, null );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( errorResponse );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( false, false ) );
+
+      verify( mockLogger ).error( Messages.getInstance()
+        .getString( "SolutionImportHandler.ERROR_IMPORTING_SCHEDULE", "TestJob", "" ) );
+      Assert.assertEquals( 0, ImportSession.getSession().getImportedScheduleJobIds().size() );
+    }
+  }
+
+  @Test
+  public void testDoImport_spaceOnlyInOutputFile_retriesWithUnderscores() {
+    FakeJobScheduleRequest scheduleRequest =
+      newScheduleRequest( "/home/admin/scheduledTransform.ktr", "/home/admin/scheduled Transform*" );
+    Response okResponse = newResponse( Response.Status.OK, "job-id-retry" );
+    when( mockSchedulerResource.createJob( ArgumentMatchers.any( IJobScheduleRequest.class ) ) )
+      .thenThrow( new RuntimeException( "error creating schedule" ) )
+      .thenReturn( okResponse );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( false, false ) );
+
+      Assert.assertEquals( "/home/admin/scheduled_Transform*", scheduleRequest.getOutputFile() );
+      Assert.assertTrue( ImportSession.getSession().getImportedScheduleJobIds().contains( "job-id-retry" ) );
+    }
+  }
+
+  @Test
+  public void testDoImport_retryNotOk_isNeitherRecordedNorLogged() {
+    FakeJobScheduleRequest scheduleRequest =
+      newScheduleRequest( "/home/admin/scheduled Transform.ktr", "/home/admin/scheduled Transform*" );
+    Response errorResponse = newResponse( Response.Status.INTERNAL_SERVER_ERROR, "retry failed" );
+    when( mockSchedulerResource.createJob( ArgumentMatchers.any( IJobScheduleRequest.class ) ) )
+      .thenThrow( new RuntimeException( "error creating schedule" ) )
+      .thenReturn( errorResponse );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( false, false ) );
+
+      verify( mockSchedulerResource, times( 2 ) ).createJob( scheduleRequest );
+      verify( mockLogger, never() ).error( ArgumentMatchers.anyString() );
+      verify( mockLogger, never() ).error( ArgumentMatchers.anyString(), ArgumentMatchers.any( Throwable.class ) );
+      Assert.assertEquals( 0, ImportSession.getSession().getImportedScheduleJobIds().size() );
+    }
+  }
+
+  @Test
+  public void testDoImport_retryOkWithoutEntity_isNotRecorded() {
+    FakeJobScheduleRequest scheduleRequest =
+      newScheduleRequest( "/home/admin/scheduled Transform.ktr", "/home/admin/scheduled Transform*" );
+    Response okWithoutEntity = newResponse( Response.Status.OK, null );
+    when( mockSchedulerResource.createJob( ArgumentMatchers.any( IJobScheduleRequest.class ) ) )
+      .thenThrow( new RuntimeException( "error creating schedule" ) )
+      .thenReturn( okWithoutEntity );
+
+    TestableScheduleImportUtil scheduleImportUtil =
+      new TestableScheduleImportUtil( Collections.singletonList( scheduleRequest ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( false, false ) );
+
+      verify( mockSchedulerResource, times( 2 ) ).createJob( scheduleRequest );
+      Assert.assertEquals( 0, ImportSession.getSession().getImportedScheduleJobIds().size() );
+    }
+  }
+
+  @Test
+  public void testDoImport_retryFails_logsTheRetryCauseAndContinues() {
+    FakeJobScheduleRequest failing =
+      newScheduleRequest( "/home/admin/scheduled Transform.ktr", "/home/admin/scheduled Transform*" );
+    FakeJobScheduleRequest next = newScheduleRequest( "/home/admin/next.prpt", "/home/admin/next.*" );
+    next.setJobName( "NextJob" );
+    RuntimeException retryFailure = new RuntimeException( "retry failed" );
+    when( mockSchedulerResource.createJob( failing ) )
+      .thenThrow( new RuntimeException( "error creating schedule" ) )
+      .thenThrow( retryFailure );
+    Response okResponse = newResponse( Response.Status.OK, "next-job-id" );
+    when( mockSchedulerResource.createJob( next ) ).thenReturn( okResponse );
+
+    List<IJobScheduleRequest> scheduleList = new ArrayList<>();
+    scheduleList.add( failing );
+    scheduleList.add( next );
+    TestableScheduleImportUtil scheduleImportUtil = new TestableScheduleImportUtil( scheduleList );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+
+      scheduleImportUtil.doImport( createImportContext( true, false ) );
+
+      verify( mockLogger ).error( Messages.getInstance().getString(
+        "SolutionImportHandler.ERROR_0001_ERROR_CREATING_SCHEDULE", "[ TestJob ] cause [ retry failed ]" ),
+        retryFailure );
+      Assert.assertEquals( Collections.singletonList( "next-job-id" ),
+        new ArrayList<>( ImportSession.getSession().getImportedScheduleJobIds() ) );
+      verify( mockLogger ).info( Messages.getInstance()
+        .getString( "SolutionImportHandler.INFO_SUCCESSFUL_SCHEDULE_IMPORT_COUNT", 1, 2 ) );
+      verify( mockSchedulerResource ).start();
+    }
+  }
+
+  @Test
+  public void testDoImport_performingRestore_logsMessages() {
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
     scheduleRequest.setInputFile( "/home/admin/test.prpt" );
     scheduleRequest.setOutputFile( "/home/admin/test.*" );
@@ -433,7 +1159,7 @@ public class ScheduleImportUtilTest {
    * so the job imports successfully.
    */
   @Test
-  public void testDoImport_fillAuditMartTime_preTimeZoneTriggerCorrected() throws Exception {
+  public void testDoImport_fillAuditMartTime_preTimeZoneTriggerCorrected() {
     // Simulate the FillAuditMartTime schedule from exportManifest.xml:
     // uiPassParam=MINUTES, repeatInterval=10, no start date fields (all default to -1)
     SimpleJobTrigger simpleJobTrigger = new SimpleJobTrigger();
@@ -487,7 +1213,7 @@ public class ScheduleImportUtilTest {
       // The trigger's uiPassParam should have been corrected from MINUTES to SECONDS
       // because 10 / 60 = 0, which is invalid
       ISimpleJobTrigger correctedTrigger = scheduleRequest.getSimpleJobTrigger();
-      Assert.assertEquals( "SECONDS", ( (SimpleJobTrigger) correctedTrigger ).getUiPassParam() );
+      Assert.assertEquals( "SECONDS", correctedTrigger.getUiPassParam() );
 
       // A warning should have been logged about the mismatch
       verify( mockLogger, Mockito.atLeastOnce() ).warn( ArgumentMatchers.argThat(
@@ -504,7 +1230,7 @@ public class ScheduleImportUtilTest {
    * is NOT forced to SECONDS — it passes through unchanged.
    */
   @Test
-  public void testDoImport_preTimeZoneTrigger_validInterval_notCorrected() throws Exception {
+  public void testDoImport_preTimeZoneTrigger_validInterval_notCorrected() {
     // Simulate the UpdateAuditData schedule: uiPassParam=MINUTES, repeatInterval=1800
     // 1800 / 60 = 30 which is valid, so no correction should be applied
     SimpleJobTrigger simpleJobTrigger = new SimpleJobTrigger();
@@ -547,7 +1273,7 @@ public class ScheduleImportUtilTest {
 
       // The trigger's uiPassParam should remain MINUTES (1800/60=30 is valid)
       ISimpleJobTrigger correctedTrigger = scheduleRequest.getSimpleJobTrigger();
-      Assert.assertEquals( "MINUTES", ( (SimpleJobTrigger) correctedTrigger ).getUiPassParam() );
+      Assert.assertEquals( "MINUTES", correctedTrigger.getUiPassParam() );
 
       // No warning should have been logged
       verify( mockLogger, never() ).warn( ArgumentMatchers.anyString() );
@@ -559,7 +1285,7 @@ public class ScheduleImportUtilTest {
    * is NOT processed by convertFromPreTimeZoneTrigger at all.
    */
   @Test
-  public void testDoImport_postTimeZoneTrigger_notModified() throws Exception {
+  public void testDoImport_postTimeZoneTrigger_notModified() {
     SimpleJobTrigger simpleJobTrigger = new SimpleJobTrigger();
     simpleJobTrigger.setRepeatInterval( 10 );
     simpleJobTrigger.setRepeatCount( 0 );
@@ -605,7 +1331,7 @@ public class ScheduleImportUtilTest {
 
       // uiPassParam should remain MINUTES — not corrected because this is a post-timezone trigger
       ISimpleJobTrigger resultTrigger = scheduleRequest.getSimpleJobTrigger();
-      Assert.assertEquals( "MINUTES", ( (SimpleJobTrigger) resultTrigger ).getUiPassParam() );
+      Assert.assertEquals( "MINUTES", resultTrigger.getUiPassParam() );
 
       // No warning logged
       verify( mockLogger, never() ).warn( ArgumentMatchers.anyString() );
@@ -619,7 +1345,7 @@ public class ScheduleImportUtilTest {
    * convertFromPreTimeZoneTrigger returns true and the job is imported normally.
    */
   @Test
-  public void testDoImport_nullSimpleJobTrigger_importsSuccessfully() throws Exception {
+  public void testDoImport_nullSimpleJobTrigger_importsSuccessfully() {
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
     scheduleRequest.setInputFile( "/home/admin/test.prpt" );
     scheduleRequest.setOutputFile( "/home/admin/test.*" );
@@ -661,7 +1387,7 @@ public class ScheduleImportUtilTest {
    * regardless of their interval value.
    */
   @Test
-  public void testDoImport_preTimeZoneTrigger_runOnce_zeroInterval_importsSuccessfully() throws Exception {
+  public void testDoImport_preTimeZoneTrigger_runOnce_zeroInterval_importsSuccessfully() {
     SimpleJobTrigger simpleJobTrigger = new SimpleJobTrigger();
     simpleJobTrigger.setRepeatInterval( 0 );
     simpleJobTrigger.setRepeatCount( 0 );
@@ -703,7 +1429,7 @@ public class ScheduleImportUtilTest {
 
       // uiPassParam should remain RUN_ONCE (unchanged)
       ISimpleJobTrigger resultTrigger = scheduleRequest.getSimpleJobTrigger();
-      Assert.assertEquals( "RUN_ONCE", ( (SimpleJobTrigger) resultTrigger ).getUiPassParam() );
+      Assert.assertEquals( "RUN_ONCE", resultTrigger.getUiPassParam() );
 
       // No error or warning should have been logged
       verify( mockLogger, never() ).error( ArgumentMatchers.anyString() );
@@ -716,7 +1442,7 @@ public class ScheduleImportUtilTest {
    * (convertFromPreTimeZoneTrigger returns false) and an error is logged.
    */
   @Test
-  public void testDoImport_preTimeZoneTrigger_zeroInterval_skipsJob() throws Exception {
+  public void testDoImport_preTimeZoneTrigger_zeroInterval_skipsJob() {
     SimpleJobTrigger simpleJobTrigger = new SimpleJobTrigger();
     simpleJobTrigger.setRepeatInterval( 0 );
     simpleJobTrigger.setRepeatCount( -1 );
@@ -759,7 +1485,7 @@ public class ScheduleImportUtilTest {
    * and the job imports successfully.
    */
   @Test
-  public void testDoImport_preTimeZoneTrigger_nullUiPassParam_defaultsToSeconds() throws Exception {
+  public void testDoImport_preTimeZoneTrigger_nullUiPassParam_defaultsToSeconds() {
     SimpleJobTrigger simpleJobTrigger = new SimpleJobTrigger();
     simpleJobTrigger.setRepeatInterval( 300 );
     simpleJobTrigger.setRepeatCount( -1 );
@@ -799,7 +1525,7 @@ public class ScheduleImportUtilTest {
 
       // uiPassParam should have been set to SECONDS
       ISimpleJobTrigger resultTrigger = scheduleRequest.getSimpleJobTrigger();
-      Assert.assertEquals( "SECONDS", ( (SimpleJobTrigger) resultTrigger ).getUiPassParam() );
+      Assert.assertEquals( "SECONDS", resultTrigger.getUiPassParam() );
 
       // Warning should have been logged about null uiPassParam, mentioning the job name
       verify( mockLogger, Mockito.atLeastOnce() ).warn( ArgumentMatchers.argThat(
@@ -815,7 +1541,7 @@ public class ScheduleImportUtilTest {
    * the job being skipped (not imported) and an error being logged.
    */
   @Test
-  public void testDoImport_preTimeZoneTrigger_invalidUiPassParam_skipsJob() throws Exception {
+  public void testDoImport_preTimeZoneTrigger_invalidUiPassParam_skipsJob() {
     SimpleJobTrigger simpleJobTrigger = new SimpleJobTrigger();
     simpleJobTrigger.setRepeatInterval( 600 );
     simpleJobTrigger.setRepeatCount( -1 );
@@ -856,7 +1582,7 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testCreateSchedulerJob_normalState_doesNotPauseJob() throws Exception {
+  public void testCreateSchedulerJob_normalState_doesNotPauseJob() {
     ScheduleImportUtil scheduleImportUtil = new ScheduleImportUtil();
 
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
@@ -877,7 +1603,7 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testCreateSchedulerJob_pausedState_pausesJob() throws Exception {
+  public void testCreateSchedulerJob_pausedState_pausesJob() {
     ScheduleImportUtil scheduleImportUtil = new ScheduleImportUtil();
 
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
@@ -899,7 +1625,59 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
-  public void testCreateSchedulerJob_nullScheduler_returnsNull() throws Exception {
+  public void testCreateSchedulerJob_pausedState_nullScheduler_returnsNullWithoutPausing() {
+    ScheduleImportUtil scheduleImportUtil = new ScheduleImportUtil();
+    FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
+    scheduleRequest.setJobState( JobState.PAUSED );
+
+    Assert.assertNull( scheduleImportUtil.createSchedulerJob( null, scheduleRequest ) );
+  }
+
+  @Test
+  public void testCreateSchedulerJob_pausedState_responseWithoutEntity_doesNotPause() {
+    ScheduleImportUtil scheduleImportUtil = new ScheduleImportUtil();
+    FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
+    scheduleRequest.setJobState( JobState.PAUSED );
+    Response mockResponse = mock( Response.class );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( mockResponse );
+
+    Assert.assertSame( mockResponse, scheduleImportUtil.createSchedulerJob( mockSchedulerResource, scheduleRequest ) );
+    verify( mockSchedulerResource, never() ).pauseJob( ArgumentMatchers.any( IJobRequest.class ) );
+  }
+
+  @Test
+  public void testCreateSchedulerJob_pausedState_nullResponse_doesNotPause() {
+    ScheduleImportUtil scheduleImportUtil = new ScheduleImportUtil();
+    FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
+    scheduleRequest.setJobState( JobState.PAUSED );
+    when( mockSchedulerResource.createJob( scheduleRequest ) ).thenReturn( null );
+
+    Assert.assertNull( scheduleImportUtil.createSchedulerJob( mockSchedulerResource, scheduleRequest ) );
+    verify( mockSchedulerResource, never() ).pauseJob( ArgumentMatchers.any( IJobRequest.class ) );
+  }
+
+  @Test
+  public void testDoImport_noSchedulerRegistered_failsBeforePausingAnything() {
+    TestableScheduleImportUtil scheduleImportUtil = new TestableScheduleImportUtil(
+      Collections.singletonList( newScheduleRequest( "/home/admin/test.prpt", "/home/admin/test.*" ) ) );
+
+    try ( MockedStatic<PentahoSystem> ignored = Mockito.mockStatic( PentahoSystem.class ) ) {
+      // PentahoSystem.get(...) is not stubbed, so no scheduler is registered.
+      IImportHelper.ImportContext ctx = createImportContext( true, false );
+      try {
+        scheduleImportUtil.doImport( ctx );
+        Assert.fail( "A missing scheduler was expected to fail the import" );
+      } catch ( NullPointerException thrown ) {
+        Assert.assertEquals( "No IScheduler2 scheduler is registered", thrown.getMessage() );
+      }
+
+      verify( mockSchedulerResource, never() ).pause();
+      verify( mockSchedulerResource, never() ).start();
+    }
+  }
+
+  @Test
+  public void testCreateSchedulerJob_nullScheduler_returnsNull() {
     ScheduleImportUtil scheduleImportUtil = new ScheduleImportUtil();
 
     FakeJobScheduleRequest scheduleRequest = new FakeJobScheduleRequest();
@@ -1062,26 +1840,6 @@ public class ScheduleImportUtilTest {
     @Override
     public void setJobParameters( List<IJobScheduleParam> parameters ) {
       this.jobParameters = parameters;
-    }
-  }
-
-  private static class ScheduleRequestMatcher implements ArgumentMatcher<IJobScheduleRequest> {
-    private final String input;
-    private final String output;
-
-    public ScheduleRequestMatcher( String input, String output ) {
-      this.input = input;
-      this.output = output;
-    }
-
-    @Override
-    public boolean matches( IJobScheduleRequest jsr ) {
-      if ( jsr == null ) {
-        return false;
-      }
-      boolean matchedInput = input.equals( FilenameUtils.separatorsToUnix( jsr.getInputFile() ) );
-      boolean matchedOutput = output.equals( FilenameUtils.separatorsToUnix( jsr.getOutputFile() ) );
-      return matchedInput && matchedOutput;
     }
   }
 }
