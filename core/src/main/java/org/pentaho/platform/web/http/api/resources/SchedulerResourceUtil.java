@@ -204,13 +204,10 @@ public class SchedulerResourceUtil {
     Map<String, String> kettleParams = new HashMap<>();
     Map<String, String> kettleVars = new HashMap<>();
     Map<String, String> scheduleKettleVars = new HashMap<>();
-    Object projectValue = parameterMap.get( "projectDir" );
-    if ( projectValue == null ) {
-      projectValue = parameterMap.get( "PROJECT_DIR" );
-    }
-    boolean fallbackToOldBehavior = projectValue == null
-      ? loadPdiSchedulingMetadata( inputFileInfo, kettleParams, kettleVars, isPvfs )
-      : loadPdiSchedulingMetadata( inputFileInfo, kettleParams, kettleVars, parameterMap, isPvfs );
+    String projectDir = getProjectDirectory( parameterMap );
+    Map<String, Object> metadataParameters = projectDir == null ? null : parameterMap;
+    boolean fallbackToOldBehavior = loadPdiSchedulingMetadataFromProvider(
+      inputFileInfo, kettleParams, kettleVars, metadataParameters, isPvfs );
 
     boolean paramsAdded = false;
     if ( pdiParameters != null ) {
@@ -220,34 +217,14 @@ public class SchedulerResourceUtil {
       pdiParameters = new HashMap<>();
     }
 
-    // Merge parameterMap with any kettleParams/kettleVars keys not already present (e.g. backup/restore compatibility).
     HashMap<String, Object> effectiveParameterMap = new HashMap<>( parameterMap );
     kettleParams.forEach( ( paramName, paramValue ) -> effectiveParameterMap.putIfAbsent( paramName, "" ) );
     kettleVars.forEach( ( varName, varValue ) -> effectiveParameterMap.putIfAbsent( varName, "" ) );
 
     if ( isPdiFile( inputFileInfo.getName() ) ) {
-      for ( Map.Entry<String, Object> parameterEntry : effectiveParameterMap.entrySet() ) {
-        String parameterName = parameterEntry.getKey();
-        Object parameterObjectValue = parameterEntry.getValue();
-
-        if ( StringUtils.isEmpty( parameterName ) || parameterObjectValue == null ) {
-          continue;
-        }
-
-        String parameterValue = parameterObjectValue.toString();
-        convertedParameterMap.put( parameterName, parameterValue );
-
-        if ( !paramsAdded && ( fallbackToOldBehavior || kettleParams.containsKey( parameterName ) ) ) {
-          pdiParameters.put( parameterName, parameterValue );
-        }
-        if ( kettleVars.containsKey( parameterName ) ) {
-          // BISERVER-15478: keep the variable key in the schedule payload, but never persist its value.
-          // Persisting default values here would override future default changes in the Kettle file.
-          // Setting an empty value forces runtime resolution from the latest file defaults.
-          scheduleKettleVars.put( parameterName, "" );
-        }
-      }
-
+      addPdiParameters( effectiveParameterMap, kettleParams, convertedParameterMap,
+        pdiParameters, paramsAdded, fallbackToOldBehavior );
+      addScheduleVariables( effectiveParameterMap, kettleVars, scheduleKettleVars );
       convertedParameterMap.put( "directory", FilenameUtils.getPathNoEndSeparator( inputFileInfo.getPath() ) );
       String type = isTransformation( inputFileInfo.getName() ) ? "transformation" : "job";
       convertedParameterMap.put( type, FilenameUtils.getBaseName( inputFileInfo.getPath() ) );
@@ -261,27 +238,72 @@ public class SchedulerResourceUtil {
     return convertedParameterMap;
   }
 
+  private static void addPdiParameters( Map<String, Object> effectiveParameterMap,
+                                        Map<String, String> kettleParams,
+                                        Map<String, Object> convertedParameterMap,
+                                        Map<String, String> pdiParameters,
+                                        boolean paramsAdded,
+                                        boolean fallbackToOldBehavior ) {
+    for ( Map.Entry<String, Object> parameterEntry : effectiveParameterMap.entrySet() ) {
+      String parameterName = parameterEntry.getKey();
+      Object parameterObjectValue = parameterEntry.getValue();
+      if ( StringUtils.isEmpty( parameterName ) || parameterObjectValue == null ) {
+        continue;
+      }
+
+      String parameterValue = parameterObjectValue.toString();
+      convertedParameterMap.put( parameterName, parameterValue );
+      if ( !paramsAdded && ( fallbackToOldBehavior || kettleParams.containsKey( parameterName ) ) ) {
+        pdiParameters.put( parameterName, parameterValue );
+      }
+    }
+  }
+
+  private static void addScheduleVariables( Map<String, Object> effectiveParameterMap,
+                                             Map<String, String> kettleVars,
+                                             Map<String, String> scheduleKettleVars ) {
+    effectiveParameterMap.forEach( ( variableName, variableValue ) -> {
+      if ( !StringUtils.isEmpty( variableName ) && variableValue != null
+        && kettleVars.containsKey( variableName ) ) {
+        // Persist blank values so runtime resolution uses the latest defaults from the Kettle file.
+        scheduleKettleVars.put( variableName, "" );
+      }
+    } );
+  }
+
   protected static boolean loadPdiSchedulingMetadata( InputFileInfo inputFileInfo, Map<String, String> kettleParams,
                                                     Map<String, String> kettleVars, boolean isPvfs ) {
+    return loadPdiSchedulingMetadataFromProvider( inputFileInfo, kettleParams, kettleVars, null, isPvfs );
+  }
+
+  protected static boolean loadPdiSchedulingMetadata( InputFileInfo inputFileInfo, Map<String, String> kettleParams,
+                                                    Map<String, String> kettleVars,
+                                                    Map<String, Object> parameterMap, boolean isPvfs ) {
+    return loadPdiSchedulingMetadataFromProvider( inputFileInfo, kettleParams, kettleVars, parameterMap, isPvfs );
+  }
+
+  private static boolean loadPdiSchedulingMetadataFromProvider( InputFileInfo inputFileInfo,
+                                                                Map<String, String> kettleParams,
+                                                                Map<String, String> kettleVars,
+                                                                Map<String, Object> parameterMap,
+                                                                boolean isPvfs ) {
     try {
       IPdiContentProvider provider = getPdiContentProvider();
       if ( provider == null ) {
         return true;
       }
 
-      Map<String, String> loadedParams = isPvfs
-        ? provider.getUserParameters( inputFileInfo.getFile() )
-        : provider.getUserParameters( inputFileInfo.getPath() );
+      Object file = isPvfs ? inputFileInfo.getFile() : inputFileInfo.getPath();
+      Map<String, String> loadedParams = getUserParameters( provider, file );
       if ( loadedParams != null ) {
         kettleParams.putAll( loadedParams );
       }
 
-      Map<String, String> loadedVars = isPvfs
-        ? provider.getVariables( inputFileInfo.getFile() )
-        : provider.getVariables( inputFileInfo.getPath() );
+      Map<String, String> loadedVars = getVariables( provider, file, getProjectDirectory( parameterMap ) );
       if ( loadedVars != null ) {
         kettleVars.putAll( loadedVars );
       }
+
       return false;
     } catch ( PluginBeanException e ) {
       logger.error( "Failed to load PDI parameters/variables for path '" + inputFileInfo.getPath()
@@ -290,40 +312,23 @@ public class SchedulerResourceUtil {
     }
   }
 
-  protected static boolean loadPdiSchedulingMetadata( InputFileInfo inputFileInfo, Map<String, String> kettleParams,
-                                                    Map<String, String> kettleVars,
-                                                    Map<String, Object> parameterMap, boolean isPvfs ) {
-    try {
-      IPdiContentProvider provider = getPdiContentProvider();
-      if ( provider == null ) {
-        return true;
-      }
-
-      Map<String, String> loadedParams = isPvfs
-        ? provider.getUserParameters( inputFileInfo.getFile() )
-        : provider.getUserParameters( inputFileInfo.getPath() );
-      if ( loadedParams != null ) {
-        kettleParams.putAll( loadedParams );
-      }
-
-      Object projectValue = parameterMap == null ? null : parameterMap.get( "projectDir" );
-      if ( projectValue == null && parameterMap != null ) {
-        projectValue = parameterMap.get( "PROJECT_DIR" );
-      }
-      String projectDir = projectValue == null ? null : projectValue.toString();
-
-      Object file = isPvfs ? inputFileInfo.getFile() : inputFileInfo.getPath();
-      Map<String, String> loadedVars = getVariables( provider, file, projectDir );
-      if ( loadedVars != null ) {
-        kettleVars.putAll( loadedVars );
-      }
-
-      return false;
-    } catch ( PluginBeanException e ) {
-      logger.error( "Failed to load PDI parameters/variables for path '" + inputFileInfo.getPath()
-        + "'. Falling back to old scheduling behavior.", e );
-      return true;
+  private static String getProjectDirectory( Map<String, Object> parameterMap ) {
+    if ( parameterMap == null ) {
+      return null;
     }
+
+    Object projectValue = parameterMap.get( "projectDir" );
+    if ( projectValue == null ) {
+      projectValue = parameterMap.get( "PROJECT_DIR" );
+    }
+    return projectValue == null ? null : projectValue.toString();
+  }
+
+  private static Map<String, String> getUserParameters( IPdiContentProvider provider, Object file ) {
+    if ( file instanceof String path ) {
+      return provider.getUserParameters( path );
+    }
+    return provider.getUserParameters( file );
   }
 
   @SuppressWarnings( "unchecked" )
@@ -335,13 +340,15 @@ public class SchedulerResourceUtil {
       try {
         Method method = provider.getClass().getMethod( "getVariables", parameterTypes );
         return (Map<String, String>) method.invoke( provider, file, projectDir );
+      } catch ( NoSuchMethodException ignored ) {
+        // The installed provider can implement an older IPdiContentProvider interface.
       } catch ( ReflectiveOperationException e ) {
         logger.error( "Failed to load project-aware PDI variables.", e );
       }
     }
 
-    if ( file instanceof String ) {
-      return provider.getVariables( (String) file );
+    if ( file instanceof String path ) {
+      return provider.getVariables( path );
     }
     return provider.getVariables( file );
   }
