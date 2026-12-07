@@ -44,6 +44,7 @@ import org.pentaho.platform.scheduler2.recur.QualifiedDayOfWeek.DayOfWeekQualifi
 import org.pentaho.platform.web.http.api.resources.services.SchedulerService.InputFileInfo;
 
 import java.io.Serializable;
+import java.lang.reflect.Method;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.GregorianCalendar;
@@ -311,16 +312,8 @@ public class SchedulerResourceUtil {
       }
       String projectDir = projectValue == null ? null : projectValue.toString();
 
-      Map<String, String> loadedVars;
-      if ( projectDir == null ) {
-        loadedVars = isPvfs
-          ? provider.getVariables( inputFileInfo.getFile() )
-          : provider.getVariables( inputFileInfo.getPath() );
-      } else {
-        loadedVars = isPvfs
-          ? provider.getVariables( inputFileInfo.getFile(), projectDir )
-          : provider.getVariables( inputFileInfo.getPath(), projectDir );
-      }
+      Object file = isPvfs ? inputFileInfo.getFile() : inputFileInfo.getPath();
+      Map<String, String> loadedVars = getVariables( provider, file, projectDir );
       if ( loadedVars != null ) {
         kettleVars.putAll( loadedVars );
       }
@@ -331,6 +324,26 @@ public class SchedulerResourceUtil {
         + "'. Falling back to old scheduling behavior.", e );
       return true;
     }
+  }
+
+  @SuppressWarnings( "unchecked" )
+  private static Map<String, String> getVariables( IPdiContentProvider provider, Object file, String projectDir ) {
+    if ( projectDir != null ) {
+      Class<?>[] parameterTypes = file instanceof String
+        ? new Class<?>[] { String.class, String.class }
+        : new Class<?>[] { Object.class, String.class };
+      try {
+        Method method = provider.getClass().getMethod( "getVariables", parameterTypes );
+        return (Map<String, String>) method.invoke( provider, file, projectDir );
+      } catch ( ReflectiveOperationException e ) {
+        logger.error( "Failed to load project-aware PDI variables.", e );
+      }
+    }
+
+    if ( file instanceof String ) {
+      return provider.getVariables( (String) file );
+    }
+    return provider.getVariables( file );
   }
 
   public static IPdiContentProvider getPdiContentProvider() throws PluginBeanException {
