@@ -14,7 +14,6 @@ package org.pentaho.platform.plugin.services.importer;
 import org.apache.commons.collections.CollectionUtils;
 
 import org.pentaho.platform.api.importexport.IImportHelper;
-import org.pentaho.platform.api.importexport.ImportException;
 import org.pentaho.platform.api.repository2.unified.RepositoryFile;
 import org.pentaho.platform.api.scheduler2.IJob;
 import org.pentaho.platform.api.scheduler2.IJobRequest;
@@ -24,6 +23,7 @@ import org.pentaho.platform.api.scheduler2.IJobTrigger;
 import org.pentaho.platform.api.scheduler2.IScheduler;
 import org.pentaho.platform.api.scheduler2.ISchedulerResource;
 import org.pentaho.platform.api.scheduler2.JobState;
+import org.pentaho.platform.api.scheduler2.SchedulerException;
 import org.pentaho.platform.api.scheduler2.SimpleJobTrigger;
 import org.pentaho.platform.engine.core.system.PentahoSystem;
 import org.pentaho.platform.plugin.services.importexport.ImportSession;
@@ -33,12 +33,22 @@ import jakarta.ws.rs.core.Response;
 import org.pentaho.platform.scheduler2.quartz.QuartzScheduler;
 
 import java.io.File;
-import java.io.IOException;
 import java.io.Serializable;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
+/**
+ * Imports schedule definitions from the active platform import session.
+ * <p>
+ * The scheduler is paused while schedules are inspected, replaced, and created. Once paused, a restart is attempted
+ * regardless of whether the import completes successfully. A restart failure is propagated unless another import
+ * failure is already in flight, in which case it is attached to the original failure as a suppressed exception.
+ * <p>
+ * Only {@link Exception}s are handled. {@link Error}s are deliberately not caught: they can't be handled safely here
+ * (even logging may fail under an {@link OutOfMemoryError}), so they propagate unchanged.
+ */
 public class ScheduleImportUtil implements IImportHelper {
   private static final String RESERVEDMAPKEY_LINEAGE_ID = "lineage-id";
   private static final String SCHEDULE_IMPORT_UTIL_NAME ="schedule-import-util";
@@ -51,158 +61,366 @@ public class ScheduleImportUtil implements IImportHelper {
     PentahoSystem.get( SolutionImportHandler.class, "solutionImportHandler", null ).addImportHelper( this );
   }
 
+  /**
+   * Imports all schedules from the active import manifest.
+   * <p>
+   * Individual schedule-creation failures are logged with their causes and do not stop the remaining schedules.
+   * Failures outside that per-schedule creation boundary are propagated after an attempt to restart the scheduler; a
+   * restart failure is then attached to them as a suppressed exception rather than replacing them.
+   *
+   * @param solutionImportHandler the import context supplying overwrite behavior and logging
+   */
   @Override
-  public void doImport( IImportHelper.ImportContext solutionImportHandler ) throws ImportException {
+  public void doImport( IImportHelper.ImportContext solutionImportHandler ) {
     List<IJobScheduleRequest> scheduleList = getScheduleList();
     if ( solutionImportHandler.isPerformingRestore() ) {
       solutionImportHandler.getLogger().info( Messages.getInstance().getString( "SolutionImportHandler.INFO_START_IMPORT_SCHEDULE" ) );
     }
     if ( CollectionUtils.isNotEmpty( scheduleList ) ) {
-      if ( solutionImportHandler.isPerformingRestore() ) {
-        solutionImportHandler.getLogger().info( Messages.getInstance().getString( "SolutionImportHandler.INFO_COUNT_SCHEDULUE", scheduleList.size() ) );
-      }
-      int successfulScheduleImportCount = 0;
-      IScheduler scheduler = PentahoSystem.get( IScheduler.class, "IScheduler2", null ); //$NON-NLS-1$
-      ISchedulerResource schedulerResource = scheduler.createSchedulerResource();
-      if ( solutionImportHandler.isPerformingRestore() ) {
-        solutionImportHandler.getLogger().debug( "Pausing the scheduler before the start of the restore process" );
-      }
-      schedulerResource.pause();
-      if ( solutionImportHandler.isPerformingRestore() ) {
-        solutionImportHandler.getLogger().debug( "Successfully paused the scheduler" );
-      }
-      for ( IJobScheduleRequest jobScheduleRequest : scheduleList ) {
-        if ( solutionImportHandler.isPerformingRestore() ) {
-          solutionImportHandler.getLogger().debug( "Restoring schedule name [ " + jobScheduleRequest.getJobName() + "] inputFile [ " + jobScheduleRequest.getInputFile() + " ] outputFile [ " + jobScheduleRequest.getOutputFile() + "]" );
-        }
-        boolean jobExists = false;
-
-        List<IJob> jobs = schedulerResource.getJobsList();
-        if ( jobs != null ) {
-
-          //paramRequest to map<String, Serializable>
-          Map<String, Serializable> mapParamsRequest = new HashMap<>();
-          for ( IJobScheduleParam paramRequest : jobScheduleRequest.getJobParameters() ) {
-            mapParamsRequest.put( paramRequest.getName(), paramRequest.getValue() );
-          }
-
-          // We will check the existing job in the repository. If the job being imported exists, we will remove it from the repository
-          for ( IJob job : jobs ) {
-
-            if ( ( mapParamsRequest.get( RESERVEDMAPKEY_LINEAGE_ID ) != null )
-              && ( mapParamsRequest.get( RESERVEDMAPKEY_LINEAGE_ID )
-              .equals( job.getJobParams().get( RESERVEDMAPKEY_LINEAGE_ID ) ) ) ) {
-              jobExists = true;
-            }
-
-            if ( solutionImportHandler.isOverwriteFile() && jobExists ) {
-              if ( solutionImportHandler.isPerformingRestore() ) {
-                solutionImportHandler.getLogger().debug( "Schedule  [ " + jobScheduleRequest.getJobName() + "] already exists and overwrite flag is set to true. Removing the job so we can add it again" );
-              }
-              IJobRequest jobRequest = scheduler.createJobRequest();
-              jobRequest.setJobId( job.getJobId() );
-              schedulerResource.removeJob( jobRequest );
-              jobExists = false;
-              break;
-            }
-          }
-        }
-
-        boolean canImport = convertFromPreTimeZoneTrigger( jobScheduleRequest, solutionImportHandler );
-        if ( !canImport ) {
-          continue;
-        }
-
-        if ( !jobExists ) {
-          try {
-            Response response = createSchedulerJob( schedulerResource, jobScheduleRequest );
-            if ( response.getStatus() == Response.Status.OK.getStatusCode() ) {
-              if ( response.getEntity() != null ) {
-                // get the schedule job id from the response and add it to the import session
-                ImportSession.getSession().addImportedScheduleJobId( response.getEntity().toString() );
-                if ( solutionImportHandler.isPerformingRestore() ) {
-                  solutionImportHandler.getLogger().debug( "Successfully restored schedule [ " + jobScheduleRequest.getJobName() + " ] " );
-                }
-                successfulScheduleImportCount++;
-              }
-            } else {
-              solutionImportHandler.getLogger().error( Messages.getInstance().getString( "SolutionImportHandler.ERROR_IMPORTING_SCHEDULE", jobScheduleRequest.getJobName(), response.getEntity() != null
-                ? response.getEntity().toString() : "" ) );
-            }
-          } catch ( Exception e ) {
-            // there is a scenario where if the file scheduled has a space in the file name, that it won't work. the
-            // di server
-
-            // replaces spaces with underscores and the export mechanism can't determine if it needs this to happen
-            // or not
-            // so, if we failed to import and there is a space in the path, try again but this time with replacing
-            // the space(s)
-            if ( jobScheduleRequest.getInputFile().contains( " " ) || jobScheduleRequest.getOutputFile()
-              .contains( " " ) ) {
-              solutionImportHandler.getLogger().debug( Messages.getInstance()
-                .getString( "SolutionImportHandler.SchedulesWithSpaces", jobScheduleRequest.getInputFile() ) );
-              File inFile = new File( jobScheduleRequest.getInputFile() );
-              File outFile = new File( jobScheduleRequest.getOutputFile() );
-              String inputFileName = inFile.getParent() + RepositoryFile.SEPARATOR
-                + inFile.getName().replace( " ", "_" );
-              String outputFileName = outFile.getParent() + RepositoryFile.SEPARATOR
-                + outFile.getName().replace( " ", "_" );
-              jobScheduleRequest.setInputFile( inputFileName );
-              jobScheduleRequest.setOutputFile( outputFileName );
-              try {
-                if ( !File.separator.equals( RepositoryFile.SEPARATOR ) ) {
-                  // on windows systems, the backslashes will result in the file not being found in the repository
-                  jobScheduleRequest.setInputFile( inputFileName.replace( File.separator, RepositoryFile.SEPARATOR ) );
-                  jobScheduleRequest
-                    .setOutputFile( outputFileName.replace( File.separator, RepositoryFile.SEPARATOR ) );
-                }
-                Response response = createSchedulerJob( schedulerResource, jobScheduleRequest );
-                if ( response.getStatus() == Response.Status.OK.getStatusCode() ) {
-                  if ( response.getEntity() != null ) {
-                    // get the schedule job id from the response and add it to the import session
-                    ImportSession.getSession().addImportedScheduleJobId( response.getEntity().toString() );
-                    successfulScheduleImportCount++;
-                  }
-                }
-              } catch ( Exception ex ) {
-                // log it and keep going. we shouldn't stop processing all schedules just because one fails.
-                solutionImportHandler.getLogger().error( Messages.getInstance()
-                  .getString( "SolutionImportHandler.ERROR_0001_ERROR_CREATING_SCHEDULE", "[ " + jobScheduleRequest.getJobName() + " ] cause [ " + ex.getMessage() + " ]" ), ex );
-              }
-            } else {
-              // log it and keep going. we shouldn't stop processing all schedules just because one fails.
-              solutionImportHandler.getLogger().error( Messages.getInstance()
-                .getString( "SolutionImportHandler.ERROR_0001_ERROR_CREATING_SCHEDULE", "[ " + jobScheduleRequest.getJobName() + " ]" ) );
-            }
-          }
-        } else {
-          solutionImportHandler.getLogger().info( Messages.getInstance()
-            .getString( "DefaultImportHandler.ERROR_0009_OVERWRITE_CONTENT", jobScheduleRequest.toString() ) );
-        }
-      }
-      if ( solutionImportHandler.isPerformingRestore() ) {
-        solutionImportHandler.getLogger().info( Messages.getInstance()
-          .getString( "SolutionImportHandler.INFO_SUCCESSFUL_SCHEDULE_IMPORT_COUNT", successfulScheduleImportCount, scheduleList.size() ) );
-      }
-      schedulerResource.start();
-      if ( solutionImportHandler.isPerformingRestore() ) {
-        solutionImportHandler.getLogger().debug( "Successfully started the scheduler" );
-      }
+      importWhileSchedulerPaused( solutionImportHandler, scheduleList );
     }
     if ( solutionImportHandler.isPerformingRestore() ) {
       solutionImportHandler.getLogger().info( Messages.getInstance().getString( "SolutionImportHandler.INFO_END_IMPORT_SCHEDULE" ) );
     }
   }
 
-  public Response createSchedulerJob( ISchedulerResource scheduler, IJobScheduleRequest jobScheduleRequest )
-    throws IOException {
-    Response rs = scheduler != null ? (Response) scheduler.createJob( jobScheduleRequest ) : null;
-    if ( jobScheduleRequest.getJobState() != JobState.NORMAL ) {
-      IJobRequest jobRequest = PentahoSystem.get( IScheduler.class, "IScheduler2", null ).createJobRequest();
+  /**
+   * Pauses the scheduler, imports the schedules and restarts the scheduler whether or not the import succeeded.
+   * <p>
+   * No {@code finally} block is used: the restart runs in the failure path, where a restart failure is attached to the
+   * in-flight import failure, and again in the success path, where it propagates.
+   *
+   * @param solutionImportHandler the import context supplying overwrite behavior and logging
+   * @param scheduleList the schedules to import, never empty
+   */
+  private void importWhileSchedulerPaused( IImportHelper.ImportContext solutionImportHandler,
+                                           List<IJobScheduleRequest> scheduleList ) {
+    if ( solutionImportHandler.isPerformingRestore() ) {
+      solutionImportHandler.getLogger().info( Messages.getInstance().getString( "SolutionImportHandler.INFO_COUNT_SCHEDULUE", scheduleList.size() ) );
+    }
+    IScheduler scheduler = getScheduler();
+    ISchedulerResource schedulerResource = scheduler.createSchedulerResource();
+    boolean wasRunning = isRunning( scheduler );
+    if ( solutionImportHandler.isPerformingRestore() ) {
+      solutionImportHandler.getLogger().debug( "Pausing the scheduler before the start of the restore process" );
+    }
+    try {
+      // The pause itself is guarded too: it can fail after the scheduler is already paused (for example while reading
+      // back its status), and everything after it, logging included, must also lead to a restart.
+      schedulerResource.pause();
+      if ( solutionImportHandler.isPerformingRestore() ) {
+        solutionImportHandler.getLogger().debug( "Successfully paused the scheduler" );
+      }
+      importSchedules( scheduler, schedulerResource, solutionImportHandler, scheduleList );
+    } catch ( Exception importFailure ) {
+      // The restart failure, if any, is attached to this failure instead of masking it.
+      restartSchedulerAfterImportFailure( scheduler, schedulerResource, wasRunning, solutionImportHandler,
+        importFailure );
+      throw importFailure;
+    }
+    restartScheduler( scheduler, schedulerResource, wasRunning, solutionImportHandler );
+  }
+
+  private void importSchedules( IScheduler scheduler, ISchedulerResource schedulerResource,
+                                IImportHelper.ImportContext solutionImportHandler,
+                                List<IJobScheduleRequest> scheduleList ) {
+    int successfulScheduleImportCount = 0;
+    for ( IJobScheduleRequest jobScheduleRequest : scheduleList ) {
+      if ( importSchedule( scheduler, schedulerResource, solutionImportHandler, jobScheduleRequest ) ) {
+        successfulScheduleImportCount++;
+      }
+    }
+    if ( solutionImportHandler.isPerformingRestore() ) {
+      solutionImportHandler.getLogger().info( Messages.getInstance()
+        .getString( "SolutionImportHandler.INFO_SUCCESSFUL_SCHEDULE_IMPORT_COUNT", successfulScheduleImportCount, scheduleList.size() ) );
+    }
+  }
+
+  /**
+   * Imports a single schedule.
+   *
+   * @return {@code true} when the schedule was created and recorded in the import session
+   */
+  private boolean importSchedule( IScheduler scheduler, ISchedulerResource schedulerResource,
+                                  IImportHelper.ImportContext solutionImportHandler,
+                                  IJobScheduleRequest jobScheduleRequest ) {
+    if ( solutionImportHandler.isPerformingRestore() ) {
+      solutionImportHandler.getLogger().debug( "Restoring schedule name [ " + jobScheduleRequest.getJobName() + "] inputFile [ " + jobScheduleRequest.getInputFile() + " ] outputFile [ " + jobScheduleRequest.getOutputFile() + "]" );
+    }
+    boolean jobExists = isExistingJobKept( scheduler, schedulerResource, solutionImportHandler, jobScheduleRequest );
+
+    if ( !convertFromPreTimeZoneTrigger( jobScheduleRequest, solutionImportHandler ) ) {
+      return false;
+    }
+    if ( jobExists ) {
+      solutionImportHandler.getLogger().info( Messages.getInstance()
+        .getString( "DefaultImportHandler.ERROR_0009_OVERWRITE_CONTENT", jobScheduleRequest.toString() ) );
+      return false;
+    }
+    return createJob( schedulerResource, solutionImportHandler, jobScheduleRequest );
+  }
+
+  /**
+   * Looks for an existing job with the same lineage id. When the overwrite flag is set, the first such job is removed
+   * so that the schedule can be added again.
+   *
+   * @return {@code true} when a job with the same lineage id exists and was kept
+   */
+  private boolean isExistingJobKept( IScheduler scheduler, ISchedulerResource schedulerResource,
+                                     IImportHelper.ImportContext solutionImportHandler,
+                                     IJobScheduleRequest jobScheduleRequest ) {
+    List<IJob> jobs = schedulerResource.getJobsList();
+    if ( jobs == null ) {
+      return false;
+    }
+    Serializable lineageId = getLineageId( jobScheduleRequest );
+    boolean jobExists = false;
+    // We will check the existing job in the repository. If the job being imported exists, we will remove it from the repository
+    for ( IJob job : jobs ) {
+      if ( lineageId != null && lineageId.equals( job.getJobParams().get( RESERVEDMAPKEY_LINEAGE_ID ) ) ) {
+        if ( solutionImportHandler.isOverwriteFile() ) {
+          removeExistingJob( scheduler, schedulerResource, solutionImportHandler, jobScheduleRequest, job );
+          return false;
+        }
+        jobExists = true;
+      }
+    }
+    return jobExists;
+  }
+
+  private Serializable getLineageId( IJobScheduleRequest jobScheduleRequest ) {
+    //paramRequest to map<String, Serializable>
+    Map<String, Serializable> mapParamsRequest = new HashMap<>();
+    for ( IJobScheduleParam paramRequest : jobScheduleRequest.getJobParameters() ) {
+      mapParamsRequest.put( paramRequest.getName(), paramRequest.getValue() );
+    }
+    return mapParamsRequest.get( RESERVEDMAPKEY_LINEAGE_ID );
+  }
+
+  private void removeExistingJob( IScheduler scheduler, ISchedulerResource schedulerResource,
+                                  IImportHelper.ImportContext solutionImportHandler,
+                                  IJobScheduleRequest jobScheduleRequest, IJob job ) {
+    if ( solutionImportHandler.isPerformingRestore() ) {
+      solutionImportHandler.getLogger().debug( "Schedule  [ " + jobScheduleRequest.getJobName() + "] already exists and overwrite flag is set to true. Removing the job so we can add it again" );
+    }
+    IJobRequest jobRequest = scheduler.createJobRequest();
+    jobRequest.setJobId( job.getJobId() );
+    schedulerResource.removeJob( jobRequest );
+  }
+
+  /**
+   * Creates the scheduler job, retrying once with underscores instead of spaces in the file names if that fails.
+   *
+   * @return {@code true} when the schedule was created and recorded in the import session
+   */
+  private boolean createJob( ISchedulerResource schedulerResource, IImportHelper.ImportContext solutionImportHandler,
+                             IJobScheduleRequest jobScheduleRequest ) {
+    try {
+      Response response = createSchedulerJob( schedulerResource, jobScheduleRequest );
+      if ( response.getStatus() == Response.Status.OK.getStatusCode() ) {
+        if ( response.getEntity() != null ) {
+          // get the schedule job id from the response and add it to the import session
+          ImportSession.getSession().addImportedScheduleJobId( response.getEntity().toString() );
+          if ( solutionImportHandler.isPerformingRestore() ) {
+            solutionImportHandler.getLogger().debug( "Successfully restored schedule [ " + jobScheduleRequest.getJobName() + " ] " );
+          }
+          return true;
+        }
+      } else {
+        solutionImportHandler.getLogger().error( Messages.getInstance().getString( "SolutionImportHandler.ERROR_IMPORTING_SCHEDULE", jobScheduleRequest.getJobName(), response.getEntity() != null
+          ? response.getEntity().toString() : "" ) );
+      }
+      return false;
+    } catch ( Exception e ) {
+      return retryJobWithoutSpaces( schedulerResource, solutionImportHandler, jobScheduleRequest, e );
+    }
+  }
+
+  /**
+   * Retries a failed job creation with underscores instead of spaces in the file names.
+   * <p>
+   * There is a scenario where, if the scheduled file has a space in its name, it won't work: the DI server replaces
+   * spaces with underscores, and the export mechanism can't determine whether that needs to happen. So if the import
+   * failed and there is a space in the path, try again with the space(s) replaced.
+   *
+   * @param failure the failure of the first attempt
+   * @return {@code true} when the retried schedule was created and recorded in the import session
+   */
+  private boolean retryJobWithoutSpaces( ISchedulerResource schedulerResource,
+                                         IImportHelper.ImportContext solutionImportHandler,
+                                         IJobScheduleRequest jobScheduleRequest, Exception failure ) {
+    if ( !jobScheduleRequest.getInputFile().contains( " " ) && !jobScheduleRequest.getOutputFile().contains( " " ) ) {
+      // log it and keep going. we shouldn't stop processing all schedules just because one fails.
+      solutionImportHandler.getLogger().error( Messages.getInstance()
+        .getString( "SolutionImportHandler.ERROR_0001_ERROR_CREATING_SCHEDULE",
+          "[ " + jobScheduleRequest.getJobName() + " ] cause [ " + failure + " ]" ), failure );
+      return false;
+    }
+    solutionImportHandler.getLogger().debug( Messages.getInstance()
+      .getString( "SolutionImportHandler.SchedulesWithSpaces", jobScheduleRequest.getInputFile() ) );
+    File inFile = new File( jobScheduleRequest.getInputFile() );
+    File outFile = new File( jobScheduleRequest.getOutputFile() );
+    String inputFileName = inFile.getParent() + RepositoryFile.SEPARATOR
+      + inFile.getName().replace( " ", "_" );
+    String outputFileName = outFile.getParent() + RepositoryFile.SEPARATOR
+      + outFile.getName().replace( " ", "_" );
+    jobScheduleRequest.setInputFile( inputFileName );
+    jobScheduleRequest.setOutputFile( outputFileName );
+    try {
+      if ( !File.separator.equals( RepositoryFile.SEPARATOR ) ) {
+        // on windows systems, the backslashes will result in the file not being found in the repository
+        jobScheduleRequest.setInputFile( inputFileName.replace( File.separator, RepositoryFile.SEPARATOR ) );
+        jobScheduleRequest
+          .setOutputFile( outputFileName.replace( File.separator, RepositoryFile.SEPARATOR ) );
+      }
+      Response response = createSchedulerJob( schedulerResource, jobScheduleRequest );
+      if ( response.getStatus() == Response.Status.OK.getStatusCode() && response.getEntity() != null ) {
+        // get the schedule job id from the response and add it to the import session
+        ImportSession.getSession().addImportedScheduleJobId( response.getEntity().toString() );
+        return true;
+      }
+    } catch ( Exception ex ) {
+      // log it and keep going. we shouldn't stop processing all schedules just because one fails.
+      solutionImportHandler.getLogger().error( Messages.getInstance()
+        .getString( "SolutionImportHandler.ERROR_0001_ERROR_CREATING_SCHEDULE", "[ " + jobScheduleRequest.getJobName() + " ] cause [ " + ex.getMessage() + " ]" ), ex );
+    }
+    return false;
+  }
+
+  private static boolean isRunning( IScheduler scheduler ) {
+    try {
+      return scheduler.getStatus() == IScheduler.SchedulerStatus.RUNNING;
+    } catch ( SchedulerException e ) {
+      return false;
+    }
+  }
+
+  /**
+   * Restarts the scheduler that the import paused.
+   * <p>
+   * When the scheduler was running before the import, it is restarted through {@link IScheduler} directly and the
+   * resulting state is verified. {@code SchedulerResource.start()} silently skips the restart when the caller is no
+   * longer authorized to schedule, which is exactly what happens once the HTTP session of a long restore expires, and
+   * would leave the server-wide scheduler paused. Otherwise the authorized {@code SchedulerResource.start()} is used,
+   * so that a caller can never resume a scheduler that someone else had deliberately paused.
+   *
+   * @throws IllegalStateException if the scheduler could not be restarted or is not running afterwards
+   */
+  private static void startScheduler( IScheduler scheduler, ISchedulerResource schedulerResource,
+                                      boolean wasRunning ) {
+    if ( !wasRunning ) {
+      schedulerResource.start();
+      return;
+    }
+    try {
+      scheduler.start();
+      IScheduler.SchedulerStatus status = scheduler.getStatus();
+      if ( status != IScheduler.SchedulerStatus.RUNNING ) {
+        throw new IllegalStateException( "The scheduler is " + status + " after being restarted" );
+      }
+    } catch ( SchedulerException e ) {
+      throw new IllegalStateException( e );
+    }
+  }
+
+  /**
+   * Restarts the scheduler after a successful import. A restart failure is logged and propagated.
+   */
+  private void restartScheduler( IScheduler scheduler, ISchedulerResource schedulerResource, boolean wasRunning,
+                                 IImportHelper.ImportContext solutionImportHandler ) {
+    try {
+      // Only the restart itself is guarded. Reporting it must not be able to masquerade as a restart failure.
+      startScheduler( scheduler, schedulerResource, wasRunning );
+    } catch ( Exception restartFailure ) {
+      logRestartFailure( solutionImportHandler, restartFailure );
+      throw restartFailure;
+    }
+    logSchedulerRestarted( solutionImportHandler );
+  }
+
+  /**
+   * Restarts the scheduler while an import failure is propagating, without throwing an exception.
+   * <p>
+   * A restart failure must not replace the in-flight import failure, so it is attached to it as a suppressed
+   * exception. The suppression is recorded before logging, because the import logger can itself fail in exactly these
+   * sequences.
+   */
+  private void restartSchedulerAfterImportFailure( IScheduler scheduler, ISchedulerResource schedulerResource,
+                                                   boolean wasRunning,
+                                                   IImportHelper.ImportContext solutionImportHandler,
+                                                   Exception importFailure ) {
+    try {
+      startScheduler( scheduler, schedulerResource, wasRunning );
+    } catch ( Exception restartFailure ) {
+      // A shared instance cannot suppress itself: addSuppressed would throw and replace the import failure.
+      if ( restartFailure != importFailure ) {
+        importFailure.addSuppressed( restartFailure );
+      }
+      logRestartFailure( solutionImportHandler, restartFailure );
+      return;
+    }
+    logSchedulerRestarted( solutionImportHandler );
+  }
+
+  /**
+   * Logs a scheduler restart failure without throwing an exception.
+   * <p>
+   * This can be called while another failure is already propagating. The import logger
+   * writes to the restore log, which can itself be unusable in precisely those failure sequences, so a logging failure
+   * is attached to the restart failure rather than allowed to escape and mask the original one.
+   *
+   * @param solutionImportHandler the import context supplying the logger
+   * @param restartFailure the scheduler restart failure to report
+   */
+  private void logRestartFailure( IImportHelper.ImportContext solutionImportHandler, Exception restartFailure ) {
+    try {
+      solutionImportHandler.getLogger().error(
+        Messages.getInstance().getString( "SolutionImportHandler.ERROR_0002_SCHEDULER_RESTART_FAILED" ),
+        restartFailure );
+    } catch ( Exception loggingFailure ) {
+      if ( loggingFailure != restartFailure ) {
+        restartFailure.addSuppressed( loggingFailure );
+      }
+    }
+  }
+
+  /**
+   * Reports a successful scheduler restart without throwing an exception.
+   * <p>
+   * This runs after the restart guard, possibly while another failure is still propagating. A
+   * failure of the import logger must therefore neither mask that failure nor turn a completed restore into a failed
+   * one, so it is deliberately swallowed: the logger is the very thing that failed, leaving nowhere to report it.
+   *
+   * @param solutionImportHandler the import context supplying the logger
+   */
+  private void logSchedulerRestarted( IImportHelper.ImportContext solutionImportHandler ) {
+    if ( !solutionImportHandler.isPerformingRestore() ) {
+      return;
+    }
+    try {
+      solutionImportHandler.getLogger().debug( "Successfully started the scheduler" );
+    } catch ( Exception loggingFailure ) {
+      // Intentionally ignored - see the method javadoc.
+    }
+  }
+
+  public Response createSchedulerJob( ISchedulerResource scheduler, IJobScheduleRequest jobScheduleRequest ) {
+    if ( scheduler == null ) {
+      return null;
+    }
+    Response rs = (Response) scheduler.createJob( jobScheduleRequest );
+    // Only a job that was actually created, and so has an id, can be paused.
+    if ( jobScheduleRequest.getJobState() != JobState.NORMAL && rs != null && rs.getEntity() != null ) {
+      IJobRequest jobRequest = getScheduler().createJobRequest();
       jobRequest.setJobId( rs.getEntity().toString() );
       scheduler.pauseJob( jobRequest );
     }
     return rs;
+  }
+
+  private static IScheduler getScheduler() {
+    return Objects.requireNonNull( PentahoSystem.get( IScheduler.class, "IScheduler2", null ), //$NON-NLS-1$
+      "No IScheduler2 scheduler is registered" );
   }
 
   protected List<IJobScheduleRequest> getScheduleList() {
@@ -212,11 +430,10 @@ public class ScheduleImportUtil implements IImportHelper {
   protected boolean convertFromPreTimeZoneTrigger( IJobScheduleRequest jobScheduleRequest,
                                                                IImportHelper.ImportContext solutionImportHandler ) {
     IJobTrigger jobTrigger = jobScheduleRequest.getSimpleJobTrigger();
-    if ( !( jobTrigger instanceof SimpleJobTrigger ) ) {
+    if ( !( jobTrigger instanceof SimpleJobTrigger simpleJobTrigger ) ) {
       // don't skip, nothing to do here
       return true;
     }
-    SimpleJobTrigger simpleJobTrigger = (SimpleJobTrigger) jobTrigger;
     if ( triggerIsPreTimeZoneSupport( simpleJobTrigger ) ) {
       // RUN_ONCE triggers are valid with any interval (including 0) and need no conversion
       if ( QuartzScheduler.UI_PASS_PARAM_RUN_ONCE.equalsIgnoreCase( simpleJobTrigger.getUiPassParam() ) ) {
@@ -238,7 +455,7 @@ public class ScheduleImportUtil implements IImportHelper {
         solutionImportHandler.getLogger().warn( Messages.getInstance()
           .getString( "SolutionImportHandler.WARN_UI_PASS_PARAM", "[ " + jobScheduleRequest.getJobName() + " ]" ));
       }
-      int calculatedInterval = 0;
+      int calculatedInterval;
       try {
         calculatedInterval = QuartzScheduler.calculateTriggerInterval( simpleJobTrigger, interval );
       } catch ( IllegalArgumentException e ) {
