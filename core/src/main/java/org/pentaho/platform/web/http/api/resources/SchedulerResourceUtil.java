@@ -44,7 +44,6 @@ import org.pentaho.platform.scheduler2.recur.QualifiedDayOfWeek.DayOfWeekQualifi
 import org.pentaho.platform.web.http.api.resources.services.SchedulerService.InputFileInfo;
 
 import java.io.Serializable;
-import java.lang.reflect.Method;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.GregorianCalendar;
@@ -58,6 +57,7 @@ import static com.cronutils.model.field.expression.FieldExpressionFactory.questi
 
 public class SchedulerResourceUtil {
   private static final String SCHEDULER_VARIABLE_OVERRIDES_TRACKED = "kettleVariablesOverrideTracked";
+  private static final String PROJECT_DIRECTORY_PARAMETER = "projectDir";
 
   private static final Log logger = LogFactory.getLog( SchedulerResourceUtil.class );
 
@@ -205,9 +205,8 @@ public class SchedulerResourceUtil {
     Map<String, String> kettleVars = new HashMap<>();
     Map<String, String> scheduleKettleVars = new HashMap<>();
     String projectDir = getProjectDirectory( parameterMap );
-    Map<String, Object> metadataParameters = projectDir == null ? null : parameterMap;
     boolean fallbackToOldBehavior = loadPdiSchedulingMetadataFromProvider(
-      inputFileInfo, kettleParams, kettleVars, metadataParameters, isPvfs );
+      inputFileInfo, kettleParams, kettleVars, projectDir, isPvfs );
 
     boolean paramsAdded = false;
     if ( pdiParameters != null ) {
@@ -276,16 +275,10 @@ public class SchedulerResourceUtil {
     return loadPdiSchedulingMetadataFromProvider( inputFileInfo, kettleParams, kettleVars, null, isPvfs );
   }
 
-  protected static boolean loadPdiSchedulingMetadata( InputFileInfo inputFileInfo, Map<String, String> kettleParams,
-                                                    Map<String, String> kettleVars,
-                                                    Map<String, Object> parameterMap, boolean isPvfs ) {
-    return loadPdiSchedulingMetadataFromProvider( inputFileInfo, kettleParams, kettleVars, parameterMap, isPvfs );
-  }
-
   private static boolean loadPdiSchedulingMetadataFromProvider( InputFileInfo inputFileInfo,
                                                                 Map<String, String> kettleParams,
                                                                 Map<String, String> kettleVars,
-                                                                Map<String, Object> parameterMap,
+                                                                String projectDir,
                                                                 boolean isPvfs ) {
     try {
       IPdiContentProvider provider = getPdiContentProvider();
@@ -299,7 +292,7 @@ public class SchedulerResourceUtil {
         kettleParams.putAll( loadedParams );
       }
 
-      Map<String, String> loadedVars = getVariables( provider, file, getProjectDirectory( parameterMap ) );
+      Map<String, String> loadedVars = getVariables( provider, file, projectDir );
       if ( loadedVars != null ) {
         kettleVars.putAll( loadedVars );
       }
@@ -313,14 +306,7 @@ public class SchedulerResourceUtil {
   }
 
   private static String getProjectDirectory( Map<String, Object> parameterMap ) {
-    if ( parameterMap == null ) {
-      return null;
-    }
-
-    Object projectValue = parameterMap.get( "projectDir" );
-    if ( projectValue == null ) {
-      projectValue = parameterMap.get( "PROJECT_DIR" );
-    }
+    Object projectValue = parameterMap == null ? null : parameterMap.get( PROJECT_DIRECTORY_PARAMETER );
     return projectValue == null ? null : projectValue.toString();
   }
 
@@ -331,26 +317,11 @@ public class SchedulerResourceUtil {
     return provider.getUserParameters( file );
   }
 
-  @SuppressWarnings( "unchecked" )
   private static Map<String, String> getVariables( IPdiContentProvider provider, Object file, String projectDir ) {
-    if ( projectDir != null ) {
-      Class<?>[] parameterTypes = file instanceof String
-        ? new Class<?>[] { String.class, String.class }
-        : new Class<?>[] { Object.class, String.class };
-      try {
-        Method method = provider.getClass().getMethod( "getVariables", parameterTypes );
-        return (Map<String, String>) method.invoke( provider, file, projectDir );
-      } catch ( NoSuchMethodException ignored ) {
-        // The installed provider can implement an older IPdiContentProvider interface.
-      } catch ( ReflectiveOperationException e ) {
-        logger.error( "Failed to load project-aware PDI variables.", e );
-      }
-    }
-
     if ( file instanceof String path ) {
-      return provider.getVariables( path );
+      return projectDir == null ? provider.getVariables( path ) : provider.getVariables( path, projectDir );
     }
-    return provider.getVariables( file );
+    return projectDir == null ? provider.getVariables( file ) : provider.getVariables( file, projectDir );
   }
 
   public static IPdiContentProvider getPdiContentProvider() throws PluginBeanException {

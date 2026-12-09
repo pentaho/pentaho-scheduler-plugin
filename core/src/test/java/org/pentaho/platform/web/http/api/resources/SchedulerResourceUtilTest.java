@@ -64,17 +64,6 @@ import static org.mockito.Mockito.when;
 @RunWith( MockitoJUnitRunner.class )
 public class SchedulerResourceUtilTest {
 
-  @Test
-  public void loadPdiSchedulingMetadataHasProjectContextOverload() throws Exception {
-    assertNotNull( SchedulerResourceUtil.class.getDeclaredMethod(
-      "loadPdiSchedulingMetadata",
-      InputFileInfo.class,
-      Map.class,
-      Map.class,
-      Map.class,
-      boolean.class ) );
-  }
-
   @Mock JobScheduleRequest scheduleRequest;
   @Mock IScheduler scheduler;
   @Mock SimpleJobTrigger simple;
@@ -84,14 +73,7 @@ public class SchedulerResourceUtilTest {
   ComplexJobTriggerProxy complex;
   Date now;
 
-  private interface ProjectAwarePdiContentProviderApi {
-    Map<String, String> getVariables( String kettleFilePath, String projectDirectory );
-
-    Map<String, String> getVariables( Object fileObject, String projectDirectory );
-  }
-
-  private static class ProjectAwarePdiContentProvider
-    implements IPdiContentProvider, ProjectAwarePdiContentProviderApi {
+  private static class ProjectAwarePdiContentProvider implements IPdiContentProvider {
     private final Map<String, String> parameters;
     private final Map<String, String> variables;
     private Object requestedFile;
@@ -577,9 +559,9 @@ public class SchedulerResourceUtilTest {
   }
 
   @Test
-  public void testHandlePdiScheduling_uppercaseProjectDirectoryLoadsProjectVariablesForPvfs() {
+  public void testHandlePdiScheduling_projectDirectoryLoadsProjectVariablesForPvfs() {
     HashMap<String, Object> params = new HashMap<>();
-    params.put( "PROJECT_DIR", "/home/admin/project" );
+    params.put( "projectDir", "/home/admin/project" );
     Object file = mock( Object.class );
     when( inputFileInfo.getName() ).thenReturn( "job.kjb" );
     when( inputFileInfo.getPath() ).thenReturn( "pvfs://job.kjb" );
