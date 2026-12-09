@@ -57,7 +57,7 @@ import static com.cronutils.model.field.expression.FieldExpressionFactory.questi
 
 public class SchedulerResourceUtil {
   private static final String SCHEDULER_VARIABLE_OVERRIDES_TRACKED = "kettleVariablesOverrideTracked";
-  private static final String PROJECT_DIRECTORY_PARAMETER = "projectDir";
+  private static final String PROJECT_DIR = "projectDir";
 
   private static final Log logger = LogFactory.getLog( SchedulerResourceUtil.class );
 
@@ -306,7 +306,7 @@ public class SchedulerResourceUtil {
   }
 
   private static String getProjectDirectory( Map<String, Object> parameterMap ) {
-    Object projectValue = parameterMap == null ? null : parameterMap.get( PROJECT_DIRECTORY_PARAMETER );
+    Object projectValue = parameterMap == null ? null : parameterMap.get( PROJECT_DIR );
     return projectValue == null ? null : projectValue.toString();
   }
 
@@ -319,9 +319,9 @@ public class SchedulerResourceUtil {
 
   private static Map<String, String> getVariables( IPdiContentProvider provider, Object file, String projectDir ) {
     if ( file instanceof String path ) {
-      return projectDir == null ? provider.getVariables( path ) : provider.getVariables( path, projectDir );
+      return provider.getVariables( path, projectDir );
     }
-    return projectDir == null ? provider.getVariables( file ) : provider.getVariables( file, projectDir );
+    return provider.getVariables( file, projectDir );
   }
 
   public static IPdiContentProvider getPdiContentProvider() throws PluginBeanException {

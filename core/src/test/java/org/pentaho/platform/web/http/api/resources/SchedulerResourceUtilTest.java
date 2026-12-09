@@ -99,11 +99,6 @@ public class SchedulerResourceUtilTest {
     }
 
     @Override
-    public Map<String, String> getVariables( String kettleFilePath ) {
-      return variables;
-    }
-
-    @Override
     public Map<String, String> getVariables( String kettleFilePath, String projectDirectory ) {
       requestedFile = kettleFilePath;
       requestedProjectDirectory = projectDirectory;
@@ -113,11 +108,6 @@ public class SchedulerResourceUtilTest {
     @Override
     public Map<String, String> getUserParameters( Object fileObject ) {
       return parameters;
-    }
-
-    @Override
-    public Map<String, String> getVariables( Object fileObject ) {
-      return variables;
     }
 
     @Override
@@ -513,7 +503,7 @@ public class SchedulerResourceUtilTest {
     variables.put( "CustomVar", "/data/default" );
     variables.put( "EmptyVar", "/empty/default" );
     variables.put( "OmittedVar", "/omitted/default" );
-    when( provider.getVariables( inputFileInfo.getPath() ) ).thenReturn( variables );
+    when( provider.getVariables( inputFileInfo.getPath(), null ) ).thenReturn( variables );
 
     try ( MockedStatic<SchedulerResourceUtil> schedulerResourceUtil =
             mockStatic( SchedulerResourceUtil.class, Mockito.CALLS_REAL_METHODS ) ) {
@@ -595,7 +585,7 @@ public class SchedulerResourceUtilTest {
     IPdiContentProvider provider = Mockito.mock( IPdiContentProvider.class );
     HashMap<String, String> pdiVariables = new HashMap<>();
     pdiVariables.put( "project", "original" );
-    when( provider.getVariables( inputFileInfo.getPath() ) ).thenReturn( pdiVariables );
+    when( provider.getVariables( inputFileInfo.getPath(), null ) ).thenReturn( pdiVariables );
 
     try ( MockedStatic<SchedulerResourceUtil> schedulerUtilMockedStatic =
             Mockito.mockStatic( SchedulerResourceUtil.class, Mockito.CALLS_REAL_METHODS ) ) {
@@ -627,7 +617,7 @@ public class SchedulerResourceUtilTest {
       SchedulerResourceUtil.class, Mockito.CALLS_REAL_METHODS ) ) {
       IPdiContentProvider mockPdiContentProvider = mock( IPdiContentProvider.class );
       when( mockPdiContentProvider.getUserParameters( mockFileObject ) ).thenReturn( new HashMap<>() );
-      when( mockPdiContentProvider.getVariables( mockFileObject ) ).thenReturn( new HashMap<>() );
+      when( mockPdiContentProvider.getVariables( mockFileObject, null ) ).thenReturn( new HashMap<>() );
       schedulerResourceUtilMockedStatic.when( SchedulerResourceUtil::getPdiContentProvider ).thenReturn(
         mockPdiContentProvider );
       result = SchedulerResourceUtil.handlePDIScheduling( inputFileInfo, params, pdiParams, true );
@@ -653,7 +643,7 @@ public class SchedulerResourceUtilTest {
     IPdiContentProvider provider = Mockito.mock( IPdiContentProvider.class );
     HashMap<String, String> pdiVariables = new HashMap<>();
     pdiVariables.put( "newVar", "kettlePropsValue" );
-    when( provider.getVariables( inputFileInfo.getPath() ) ).thenReturn( pdiVariables );
+    when( provider.getVariables( inputFileInfo.getPath(), null ) ).thenReturn( pdiVariables );
 
     try ( MockedStatic<SchedulerResourceUtil> schedulerUtilMockedStatic =
             Mockito.mockStatic( SchedulerResourceUtil.class, Mockito.CALLS_REAL_METHODS ) ) {
@@ -696,7 +686,7 @@ public class SchedulerResourceUtilTest {
     pdiVariables.put( "ENV_TYPE", "dev" );
 
     when( provider.getUserParameters( inputFileInfo.getPath() ) ).thenReturn( pdiParameters );
-    when( provider.getVariables( inputFileInfo.getPath() ) ).thenReturn( pdiVariables );
+    when( provider.getVariables( inputFileInfo.getPath(), null ) ).thenReturn( pdiVariables );
 
     try ( MockedStatic<SchedulerResourceUtil> schedulerUtilMockedStatic =
             Mockito.mockStatic( SchedulerResourceUtil.class, Mockito.CALLS_REAL_METHODS ) ) {
