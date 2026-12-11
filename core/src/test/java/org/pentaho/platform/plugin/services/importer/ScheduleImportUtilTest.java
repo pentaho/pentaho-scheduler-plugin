@@ -21,6 +21,7 @@ import org.mockito.ArgumentMatchers;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.pentaho.platform.api.engine.IAuthorizationPolicy;
 import org.pentaho.platform.api.scheduler2.ICronJobTrigger;
 import org.pentaho.platform.api.scheduler2.IJob;
 import org.pentaho.platform.api.scheduler2.IJobRequest;
@@ -35,6 +36,7 @@ import org.pentaho.platform.engine.core.system.PentahoSystem;
 import org.pentaho.platform.plugin.services.importexport.ImportSession;
 import org.pentaho.platform.plugin.services.importexport.exportManifest.ExportManifest;
 import org.pentaho.platform.plugin.services.messages.Messages;
+import org.pentaho.platform.security.policy.rolebased.actions.SchedulerAction;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -63,6 +65,7 @@ public class ScheduleImportUtilTest {
   private ISchedulerResource mockSchedulerResource;
   private IJobRequest mockJobRequest;
   private Log mockLogger;
+  private IAuthorizationPolicy mockPolicy;
   private SolutionImportHandler importHandler;
   private ExportManifest manifest;
   private ScheduleImportUtil scheduleImportUtil;
@@ -73,6 +76,8 @@ public class ScheduleImportUtilTest {
     mockSchedulerResource = mock( ISchedulerResource.class );
     mockJobRequest = mock( IJobRequest.class );
     mockLogger = mock( Log.class );
+    mockPolicy = mock( IAuthorizationPolicy.class );
+    when( mockPolicy.isAllowed( SchedulerAction.NAME ) ).thenReturn( true );
     importHandler = mock( SolutionImportHandler.class );
     ImportSession importSession = mock( ImportSession.class );
     manifest = mock( ExportManifest.class );
@@ -98,6 +103,7 @@ public class ScheduleImportUtilTest {
   private void stubPentahoSystem( MockedStatic<PentahoSystem> pentahoSystemMock ) {
     pentahoSystemMock.when( () -> PentahoSystem.get( IScheduler.class, "IScheduler2", null ) )
       .thenReturn( mockScheduler );
+    pentahoSystemMock.when( () -> PentahoSystem.get( IAuthorizationPolicy.class ) ).thenReturn( mockPolicy );
   }
 
   private void doImport( boolean performingRestore, boolean overwriteFile,
@@ -183,8 +189,8 @@ public class ScheduleImportUtilTest {
 
     doImport( false, false, request );
 
-    InOrder order = Mockito.inOrder( mockSchedulerResource );
-    order.verify( mockSchedulerResource ).pause();
+    InOrder order = Mockito.inOrder( mockScheduler, mockSchedulerResource );
+    order.verify( mockScheduler ).pause();
     order.verify( mockSchedulerResource ).createJob( request );
     order.verify( mockSchedulerResource ).start();
     assertImportedIds( "job-id-123" );
@@ -228,7 +234,7 @@ public class ScheduleImportUtilTest {
       Assert.assertSame( importFailure, thrown );
     }
 
-    verify( mockSchedulerResource ).pause();
+    verify( mockScheduler ).pause();
     verify( mockSchedulerResource ).start();
   }
 
@@ -247,7 +253,7 @@ public class ScheduleImportUtilTest {
       Assert.assertArrayEquals( new Throwable[] { restartFailure }, thrown.getSuppressed() );
     }
 
-    verify( mockSchedulerResource ).pause();
+    verify( mockScheduler ).pause();
     verify( mockSchedulerResource ).start();
     verify( mockLogger ).error( EXPECTED_RESTART_FAILED_MESSAGE, restartFailure );
   }
@@ -265,7 +271,7 @@ public class ScheduleImportUtilTest {
       Assert.assertEquals( 0, thrown.getSuppressed().length );
     }
 
-    verify( mockSchedulerResource ).pause();
+    verify( mockScheduler ).pause();
     verify( mockSchedulerResource, never() ).start();
     verify( mockScheduler, never() ).start();
   }
@@ -307,7 +313,7 @@ public class ScheduleImportUtilTest {
       Assert.assertArrayEquals( new Throwable[] { loggingFailure }, restartFailure.getSuppressed() );
     }
 
-    verify( mockSchedulerResource ).pause();
+    verify( mockScheduler ).pause();
     verify( mockSchedulerResource ).start();
   }
 
@@ -326,7 +332,7 @@ public class ScheduleImportUtilTest {
 
     doImport( true, false, request );
 
-    verify( mockSchedulerResource ).pause();
+    verify( mockScheduler ).pause();
     verify( mockSchedulerResource ).start();
     verify( mockLogger, never() ).error( ArgumentMatchers.eq( EXPECTED_RESTART_FAILED_MESSAGE ),
       ArgumentMatchers.any( Throwable.class ) );
@@ -460,15 +466,15 @@ public class ScheduleImportUtilTest {
       Assert.assertSame( loggingFailure, thrown );
     }
 
-    verify( mockSchedulerResource ).pause();
+    verify( mockScheduler ).pause();
     verify( mockSchedulerResource ).start();
   }
 
   @Test
   public void testDoImportPauseFailingAfterPausingStillRestartsTheScheduler() throws Exception {
-    RuntimeException pauseFailure = new RuntimeException( "failed to get the scheduler status" );
+    RuntimeException pauseFailure = new RuntimeException( "failed to persist the scheduler state" );
     when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
-    doThrow( pauseFailure ).when( mockSchedulerResource ).pause();
+    doThrow( pauseFailure ).when( mockScheduler ).pause();
 
     try {
       doImport( true, false, newScheduleRequest() );
@@ -486,8 +492,8 @@ public class ScheduleImportUtilTest {
 
   @Test
   public void testDoImportPauseFailureWithUnknownStatusUsesTheAuthorizedRestart() throws Exception {
-    RuntimeException pauseFailure = new RuntimeException( "failed to get the scheduler status" );
-    doThrow( pauseFailure ).when( mockSchedulerResource ).pause();
+    RuntimeException pauseFailure = new RuntimeException( "failed to persist the scheduler state" );
+    doThrow( pauseFailure ).when( mockScheduler ).pause();
 
     try {
       doImport( false, false, newScheduleRequest() );
@@ -501,6 +507,153 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
+  public void testDoImportUnauthorizedCallerDoesNotResumeAnAdministratorPause() throws Exception {
+    // A caller that may not schedule never pauses anything, so it must not restart anything either: a pause made by an
+    // administrator meanwhile must stay in place.
+    FakeJobScheduleRequest request = newScheduleRequest();
+    stubSuccessfulCreation( request, "job-id-123" );
+    when( mockPolicy.isAllowed( SchedulerAction.NAME ) ).thenReturn( false );
+    when( mockScheduler.getStatus() )
+      .thenReturn( IScheduler.SchedulerStatus.RUNNING )
+      .thenReturn( IScheduler.SchedulerStatus.PAUSED );
+
+    doImport( false, false, request );
+
+    verify( mockScheduler, never() ).pause();
+    verify( mockSchedulerResource, never() ).pause();
+    verify( mockScheduler, never() ).start();
+    verify( mockSchedulerResource, never() ).start();
+  }
+
+  @Test
+  public void testDoImportUnauthorizedCallerFailureNeitherPausesNorRestarts() throws Exception {
+    RuntimeException importFailure = new RuntimeException( "not allowed to schedule" );
+    when( mockSchedulerResource.getJobsList() ).thenThrow( importFailure );
+    when( mockPolicy.isAllowed( SchedulerAction.NAME ) ).thenReturn( false );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
+
+    try {
+      doImport( true, false, newScheduleRequest() );
+      Assert.fail( "The import failure was expected" );
+    } catch ( RuntimeException thrown ) {
+      Assert.assertSame( importFailure, thrown );
+    }
+
+    verify( mockScheduler, never() ).pause();
+    verify( mockSchedulerResource, never() ).pause();
+    verify( mockScheduler, never() ).start();
+    verify( mockSchedulerResource, never() ).start();
+    // Nothing was paused, so the restore log must not claim the scheduler was paused or restarted.
+    verify( mockLogger, never() ).debug( "Pausing the scheduler before the start of the restore process" );
+    verify( mockLogger, never() ).debug( "Successfully paused the scheduler" );
+    verify( mockLogger, never() ).debug( "Successfully started the scheduler" );
+  }
+
+  @Test
+  public void testDoImportMissingAuthorizationPolicyNeitherPausesNorRestarts() throws Exception {
+    FakeJobScheduleRequest request = newScheduleRequest();
+    stubSuccessfulCreation( request, "job-id-123" );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
+    when( manifest.getScheduleList() ).thenReturn( Collections.singletonList( request ) );
+
+    try ( MockedStatic<PentahoSystem> pentahoSystemMock = Mockito.mockStatic( PentahoSystem.class ) ) {
+      stubPentahoSystem( pentahoSystemMock );
+      pentahoSystemMock.when( () -> PentahoSystem.get( IAuthorizationPolicy.class ) ).thenReturn( null );
+      scheduleImportUtil.doImport( importHandler );
+    }
+
+    verify( mockScheduler, never() ).pause();
+    verify( mockSchedulerResource, never() ).pause();
+    verify( mockScheduler, never() ).start();
+    verify( mockSchedulerResource, never() ).start();
+  }
+
+  @Test
+  public void testDoImportFailingAuthorizationCheckNeitherPausesNorRestarts() throws Exception {
+    FakeJobScheduleRequest request = newScheduleRequest();
+    stubSuccessfulCreation( request, "job-id-123" );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
+    when( mockPolicy.isAllowed( SchedulerAction.NAME ) ).thenThrow( new IllegalStateException( "no authentication" ) );
+
+    doImport( false, false, request );
+
+    verify( mockScheduler, never() ).pause();
+    verify( mockSchedulerResource, never() ).pause();
+    verify( mockScheduler, never() ).start();
+    verify( mockSchedulerResource, never() ).start();
+  }
+
+  @Test
+  public void testDoImportAuthorizationIsCheckedBeforePausing() throws Exception {
+    // Ownership of the pause is decided up front, so losing the authorization during the import (for example when a
+    // restore's session expires) still lets the import restart the scheduler it paused.
+    FakeJobScheduleRequest request = newScheduleRequest();
+    stubSuccessfulCreation( request, "job-id-123" );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
+    when( mockPolicy.isAllowed( SchedulerAction.NAME ) ).thenReturn( true ).thenReturn( false );
+
+    doImport( false, false, request );
+
+    InOrder order = Mockito.inOrder( mockPolicy, mockScheduler );
+    order.verify( mockPolicy ).isAllowed( "org.pentaho.scheduler.manage" );
+    order.verify( mockScheduler ).pause();
+    order.verify( mockScheduler ).start();
+    verify( mockPolicy, times( 1 ) ).isAllowed( SchedulerAction.NAME );
+    verify( mockSchedulerResource, never() ).pause();
+    verify( mockSchedulerResource, never() ).start();
+  }
+
+  @Test
+  public void testDoImportAuthorizationGrantedAfterTheDecisionNeitherPausesNorRestarts() throws Exception {
+    // The pause no longer goes through SchedulerResource.pause(), whose own authorization check could disagree with the
+    // decision taken here and pause a scheduler this import would then not restart.
+    FakeJobScheduleRequest request = newScheduleRequest();
+    stubSuccessfulCreation( request, "job-id-123" );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
+    when( mockPolicy.isAllowed( SchedulerAction.NAME ) ).thenReturn( false ).thenReturn( true );
+
+    doImport( false, false, request );
+
+    verify( mockPolicy, times( 1 ) ).isAllowed( SchedulerAction.NAME );
+    verify( mockScheduler, never() ).pause();
+    verify( mockSchedulerResource, never() ).pause();
+    verify( mockScheduler, never() ).start();
+    verify( mockSchedulerResource, never() ).start();
+  }
+
+  @Test
+  public void testDoImportAuthorizedImportOfAPausedSchedulerUsesTheAuthorizedRestart() throws Exception {
+    // The scheduler was already paused before the import, so this import does not own the pause and keeps the
+    // authorization-checked restart.
+    FakeJobScheduleRequest request = newScheduleRequest();
+    stubSuccessfulCreation( request, "job-id-123" );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.PAUSED );
+
+    doImport( false, false, request );
+
+    verify( mockScheduler ).pause();
+    verify( mockScheduler, never() ).start();
+    verify( mockSchedulerResource ).start();
+  }
+
+  @Test
+  public void testDoImportCheckedPauseFailureIsWrappedAndStillRestarts() throws Exception {
+    SchedulerException pauseFailure = new SchedulerException( "quartz cannot enter standby" );
+    when( mockScheduler.getStatus() ).thenReturn( IScheduler.SchedulerStatus.RUNNING );
+    doThrow( pauseFailure ).when( mockScheduler ).pause();
+
+    try {
+      doImport( true, false, newScheduleRequest() );
+      Assert.fail( "The pause failure was expected" );
+    } catch ( IllegalStateException thrown ) {
+      Assert.assertSame( pauseFailure, thrown.getCause() );
+    }
+
+    verify( mockScheduler ).start();
+    verify( mockSchedulerResource, never() ).createJob( ArgumentMatchers.any( IJobScheduleRequest.class ) );
+  }
+
+  @Test
   public void testDoImportRunningSchedulerIsRestartedDirectlyAndVerified() throws Exception {
     FakeJobScheduleRequest request = newScheduleRequest();
     stubSuccessfulCreation( request, "job-id-123" );
@@ -508,7 +661,7 @@ public class ScheduleImportUtilTest {
 
     doImport( true, false, request );
 
-    verify( mockSchedulerResource ).pause();
+    verify( mockScheduler ).pause();
     verify( mockScheduler ).start();
     verify( mockScheduler, times( 2 ) ).getStatus();
     verify( mockSchedulerResource, never() ).start();
