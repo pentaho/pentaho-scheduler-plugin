@@ -45,6 +45,7 @@ import org.pentaho.platform.web.http.api.resources.services.SchedulerService.Inp
 
 import java.io.Serializable;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.Date;
 import java.util.GregorianCalendar;
 import java.util.HashMap;
@@ -57,7 +58,6 @@ import static com.cronutils.model.field.expression.FieldExpressionFactory.questi
 
 public class SchedulerResourceUtil {
   private static final String SCHEDULER_VARIABLE_OVERRIDES_TRACKED = "kettleVariablesOverrideTracked";
-  private static final String PROJECT_DIR = "projectDir";
 
   private static final Log logger = LogFactory.getLog( SchedulerResourceUtil.class );
 
@@ -204,9 +204,8 @@ public class SchedulerResourceUtil {
     Map<String, String> kettleParams = new HashMap<>();
     Map<String, String> kettleVars = new HashMap<>();
     Map<String, String> scheduleKettleVars = new HashMap<>();
-    String projectDir = getProjectDirectory( parameterMap );
-    boolean fallbackToOldBehavior = loadPdiSchedulingMetadataFromProvider(
-      inputFileInfo, kettleParams, kettleVars, projectDir, isPvfs );
+    boolean fallbackToOldBehavior = loadPdiSchedulingMetadata(
+      inputFileInfo, kettleParams, kettleVars, getUserSetVariables( parameterMap ), isPvfs );
 
     boolean paramsAdded = false;
     if ( pdiParameters != null ) {
@@ -270,29 +269,34 @@ public class SchedulerResourceUtil {
     } );
   }
 
+  /**
+   * @deprecated Use {@link #loadPdiSchedulingMetadata(InputFileInfo, Map, Map, Map, boolean)}.
+   */
+  @Deprecated
   protected static boolean loadPdiSchedulingMetadata( InputFileInfo inputFileInfo, Map<String, String> kettleParams,
                                                     Map<String, String> kettleVars, boolean isPvfs ) {
-    return loadPdiSchedulingMetadataFromProvider( inputFileInfo, kettleParams, kettleVars, null, isPvfs );
+    return loadPdiSchedulingMetadata( inputFileInfo, kettleParams, kettleVars, Collections.emptyMap(), isPvfs );
   }
 
-  private static boolean loadPdiSchedulingMetadataFromProvider( InputFileInfo inputFileInfo,
-                                                                Map<String, String> kettleParams,
-                                                                Map<String, String> kettleVars,
-                                                                String projectDir,
-                                                                boolean isPvfs ) {
+  protected static boolean loadPdiSchedulingMetadata( InputFileInfo inputFileInfo, Map<String, String> kettleParams,
+                                                    Map<String, String> kettleVars,
+                                                    Map<String, String> userSetVariables, boolean isPvfs ) {
     try {
       IPdiContentProvider provider = getPdiContentProvider();
       if ( provider == null ) {
         return true;
       }
 
-      Object file = isPvfs ? inputFileInfo.getFile() : inputFileInfo.getPath();
-      Map<String, String> loadedParams = getUserParameters( provider, file );
+      Map<String, String> loadedParams = isPvfs
+        ? provider.getUserParameters( inputFileInfo.getFile() )
+        : provider.getUserParameters( inputFileInfo.getPath() );
       if ( loadedParams != null ) {
         kettleParams.putAll( loadedParams );
       }
 
-      Map<String, String> loadedVars = getVariables( provider, file, projectDir );
+      Map<String, String> loadedVars = isPvfs
+        ? provider.getVariables( inputFileInfo.getFile(), userSetVariables )
+        : provider.getVariables( inputFileInfo.getPath(), userSetVariables );
       if ( loadedVars != null ) {
         kettleVars.putAll( loadedVars );
       }
@@ -305,23 +309,17 @@ public class SchedulerResourceUtil {
     }
   }
 
-  private static String getProjectDirectory( Map<String, Object> parameterMap ) {
-    Object projectValue = parameterMap == null ? null : parameterMap.get( PROJECT_DIR );
-    return projectValue == null ? null : projectValue.toString();
-  }
-
-  private static Map<String, String> getUserParameters( IPdiContentProvider provider, Object file ) {
-    if ( file instanceof String path ) {
-      return provider.getUserParameters( path );
+  // The schedule values that the user set. The provider loads the file with them.
+  private static Map<String, String> getUserSetVariables( Map<String, Object> parameterMap ) {
+    Map<String, String> userSetVariables = new HashMap<>();
+    if ( parameterMap != null ) {
+      parameterMap.forEach( ( name, value ) -> {
+        if ( value != null ) {
+          userSetVariables.put( name, value.toString() );
+        }
+      } );
     }
-    return provider.getUserParameters( file );
-  }
-
-  private static Map<String, String> getVariables( IPdiContentProvider provider, Object file, String projectDir ) {
-    if ( file instanceof String path ) {
-      return provider.getVariables( path, projectDir );
-    }
-    return provider.getVariables( file, projectDir );
+    return userSetVariables;
   }
 
   public static IPdiContentProvider getPdiContentProvider() throws PluginBeanException {
