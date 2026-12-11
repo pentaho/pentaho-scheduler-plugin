@@ -13,6 +13,7 @@ package org.pentaho.platform.plugin.services.importer;
 
 import org.apache.commons.collections.CollectionUtils;
 
+import org.pentaho.platform.api.engine.IAuthorizationPolicy;
 import org.pentaho.platform.api.importexport.IImportHelper;
 import org.pentaho.platform.api.repository2.unified.RepositoryFile;
 import org.pentaho.platform.api.scheduler2.IJob;
@@ -28,6 +29,7 @@ import org.pentaho.platform.api.scheduler2.SimpleJobTrigger;
 import org.pentaho.platform.engine.core.system.PentahoSystem;
 import org.pentaho.platform.plugin.services.importexport.ImportSession;
 import org.pentaho.platform.plugin.services.messages.Messages;
+import org.pentaho.platform.security.policy.rolebased.actions.SchedulerAction;
 
 import jakarta.ws.rs.core.Response;
 import org.pentaho.platform.scheduler2.quartz.QuartzScheduler;
@@ -100,25 +102,34 @@ public class ScheduleImportUtil implements IImportHelper {
     }
     IScheduler scheduler = getScheduler();
     ISchedulerResource schedulerResource = scheduler.createSchedulerResource();
-    boolean wasRunning = isRunning( scheduler );
-    if ( solutionImportHandler.isPerformingRestore() ) {
+    // One authorization decision governs both the pause and the restart: a caller that may not schedule neither pauses
+    // nor restarts the scheduler, and one that may pauses it here directly, so this import owns that pause.
+    boolean scheduleAllowed = isScheduleAllowed();
+    boolean pausedByThisImport = scheduleAllowed && isRunning( scheduler );
+    if ( scheduleAllowed && solutionImportHandler.isPerformingRestore() ) {
       solutionImportHandler.getLogger().debug( "Pausing the scheduler before the start of the restore process" );
     }
     try {
-      // The pause itself is guarded too: it can fail after the scheduler is already paused (for example while reading
-      // back its status), and everything after it, logging included, must also lead to a restart.
-      schedulerResource.pause();
-      if ( solutionImportHandler.isPerformingRestore() ) {
-        solutionImportHandler.getLogger().debug( "Successfully paused the scheduler" );
+      // The pause itself is guarded too: it can fail after the scheduler is already paused (for example while
+      // persisting its state), and everything after it, logging included, must also lead to a restart.
+      if ( scheduleAllowed ) {
+        pauseScheduler( scheduler );
+        if ( solutionImportHandler.isPerformingRestore() ) {
+          solutionImportHandler.getLogger().debug( "Successfully paused the scheduler" );
+        }
       }
       importSchedules( scheduler, schedulerResource, solutionImportHandler, scheduleList );
     } catch ( Exception importFailure ) {
       // The restart failure, if any, is attached to this failure instead of masking it.
-      restartSchedulerAfterImportFailure( scheduler, schedulerResource, wasRunning, solutionImportHandler,
-        importFailure );
+      if ( scheduleAllowed ) {
+        restartSchedulerAfterImportFailure( scheduler, schedulerResource, pausedByThisImport, solutionImportHandler,
+          importFailure );
+      }
       throw importFailure;
     }
-    restartScheduler( scheduler, schedulerResource, wasRunning, solutionImportHandler );
+    if ( scheduleAllowed ) {
+      restartScheduler( scheduler, schedulerResource, pausedByThisImport, solutionImportHandler );
+    }
   }
 
   private void importSchedules( IScheduler scheduler, ISchedulerResource schedulerResource,
@@ -296,19 +307,47 @@ public class ScheduleImportUtil implements IImportHelper {
   }
 
   /**
+   * Indicates whether the caller may manage the scheduler, using the same check as {@code SchedulerService}. When the
+   * policy is missing or cannot be evaluated the caller is treated as not authorized. It is evaluated once per import,
+   * so that the pause and the restart can never be governed by different authorization decisions.
+   */
+  private static boolean isScheduleAllowed() {
+    try {
+      IAuthorizationPolicy policy = PentahoSystem.get( IAuthorizationPolicy.class );
+      return policy != null && policy.isAllowed( SchedulerAction.NAME );
+    } catch ( Exception e ) {
+      return false;
+    }
+  }
+
+  /**
+   * Pauses the scheduler on behalf of an import that was authorized to do so. {@code SchedulerResource.pause()} is not
+   * used because it repeats the authorization check, which could then disagree with the decision this import's restart
+   * relies on.
+   */
+  private static void pauseScheduler( IScheduler scheduler ) {
+    try {
+      scheduler.pause();
+    } catch ( SchedulerException e ) {
+      throw new IllegalStateException( e );
+    }
+  }
+
+  /**
    * Restarts the scheduler that the import paused.
    * <p>
-   * When the scheduler was running before the import, it is restarted through {@link IScheduler} directly and the
-   * resulting state is verified. {@code SchedulerResource.start()} silently skips the restart when the caller is no
-   * longer authorized to schedule, which is exactly what happens once the HTTP session of a long restore expires, and
-   * would leave the server-wide scheduler paused. Otherwise the authorized {@code SchedulerResource.start()} is used,
-   * so that a caller can never resume a scheduler that someone else had deliberately paused.
+   * When this import paused a running scheduler, it is restarted through {@link IScheduler} directly and the resulting
+   * state is verified. {@code SchedulerResource.start()} silently skips the restart when the caller is no longer
+   * authorized to schedule, for example once the HTTP session of a long restore expires, which would leave the
+   * server-wide scheduler paused. When the scheduler wasn't running before the import, the authorized
+   * {@code SchedulerResource.start()} is used instead. This is only called for imports that were allowed to pause it.
    *
+   * @param pausedByThisImport whether this import paused a running scheduler
    * @throws IllegalStateException if the scheduler could not be restarted or is not running afterwards
    */
   private static void startScheduler( IScheduler scheduler, ISchedulerResource schedulerResource,
-                                      boolean wasRunning ) {
-    if ( !wasRunning ) {
+                                      boolean pausedByThisImport ) {
+    if ( !pausedByThisImport ) {
       schedulerResource.start();
       return;
     }
@@ -326,11 +365,11 @@ public class ScheduleImportUtil implements IImportHelper {
   /**
    * Restarts the scheduler after a successful import. A restart failure is logged and propagated.
    */
-  private void restartScheduler( IScheduler scheduler, ISchedulerResource schedulerResource, boolean wasRunning,
+  private void restartScheduler( IScheduler scheduler, ISchedulerResource schedulerResource, boolean pausedByThisImport,
                                  IImportHelper.ImportContext solutionImportHandler ) {
     try {
       // Only the restart itself is guarded. Reporting it must not be able to masquerade as a restart failure.
-      startScheduler( scheduler, schedulerResource, wasRunning );
+      startScheduler( scheduler, schedulerResource, pausedByThisImport );
     } catch ( Exception restartFailure ) {
       logRestartFailure( solutionImportHandler, restartFailure );
       throw restartFailure;
@@ -346,11 +385,11 @@ public class ScheduleImportUtil implements IImportHelper {
    * sequences.
    */
   private void restartSchedulerAfterImportFailure( IScheduler scheduler, ISchedulerResource schedulerResource,
-                                                   boolean wasRunning,
+                                                   boolean pausedByThisImport,
                                                    IImportHelper.ImportContext solutionImportHandler,
                                                    Exception importFailure ) {
     try {
-      startScheduler( scheduler, schedulerResource, wasRunning );
+      startScheduler( scheduler, schedulerResource, pausedByThisImport );
     } catch ( Exception restartFailure ) {
       // A shared instance cannot suppress itself: addSuppressed would throw and replace the import failure.
       if ( restartFailure != importFailure ) {
