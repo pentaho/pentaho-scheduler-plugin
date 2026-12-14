@@ -58,6 +58,24 @@ public class JobParamsAdapterTest {
   }
 
   @Test
+  public void testMarshal_PreservesEmptyRootVariableAndTrackingKey() throws Exception {
+    Map<String, Object> dataMap = new HashMap<>();
+    dataMap.put( "VariableTest", "" );
+    dataMap.put( "kettleVariablesOverrideTracked", "true" );
+    dataMap.put( "variables", new HashMap<String, String>() {{
+      put( "VariableTest", "" );
+    }} );
+
+    JobParams result = new JobParamsAdapter().marshal( dataMap );
+    Arrays.sort( result.jobParams, new JobParamWholeComparator() );
+
+    assertJobParamArrayEquals( "", createJobParams( new JobParam[]{
+      createJobParam( "VariableTest", "" ),
+      createJobParam( "kettleVariablesOverrideTracked", "true" )
+    } ).jobParams, result.jobParams );
+  }
+
+  @Test
   public void testMarshalMultiValue() throws Exception {
     JobParamsAdapter adapter = new JobParamsAdapter();
 

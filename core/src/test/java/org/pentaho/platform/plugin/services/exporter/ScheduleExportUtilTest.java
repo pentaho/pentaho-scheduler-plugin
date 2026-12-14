@@ -45,6 +45,7 @@ import org.pentaho.platform.web.http.api.resources.JobScheduleRequest;
 import org.pentaho.platform.web.http.api.resources.RepositoryFileStreamProvider;
 
 import java.io.ByteArrayOutputStream;
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -348,6 +349,30 @@ public class ScheduleExportUtilTest {
           || jobScheduleParam.getValue().equals( d )
           || jobScheduleParam.getValue().equals( b ) );
     }
+  }
+
+  @Test
+  public void testCreateJobScheduleRequest_PreservesVariableOverrideTracking() throws ExportException {
+    JobScheduleRequest realRequest = new JobScheduleRequest();
+    when( scheduler.createJobScheduleRequest() ).thenReturn( realRequest );
+    Map<String, Object> params = new HashMap<>();
+    params.put( "emptyVariable", "" );
+    params.put( "overriddenVariable", "/data/custom" );
+    params.put( "kettleVariablesOverrideTracked", "true" );
+
+    Job job = mock( Job.class );
+    CronJobTrigger trigger = mock( CronJobTrigger.class );
+    when( job.getJobTrigger() ).thenReturn( trigger );
+    when( job.getJobName() ).thenReturn( "JOB" );
+    when( job.getJobParams() ).thenReturn( params );
+
+    JobScheduleRequest request = ScheduleExportUtil.createJobScheduleRequest( job );
+    Map<String, Serializable> exported = new HashMap<>();
+    request.getJobParameters().forEach( param -> exported.put( param.getName(), param.getValue() ) );
+
+    assertEquals( "", exported.get( "emptyVariable" ) );
+    assertEquals( "/data/custom", exported.get( "overriddenVariable" ) );
+    assertEquals( "true", exported.get( "kettleVariablesOverrideTracked" ) );
   }
 
   @Test
