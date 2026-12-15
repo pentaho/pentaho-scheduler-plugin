@@ -977,6 +977,37 @@ public class ScheduleImportUtilTest {
   }
 
   @Test
+  public void testCreateSchedulerJobPausedStateFailedCreationDoesNotPauseTheErrorMessage() throws Exception {
+    // SchedulerResource.createJob() reports a failure as HTTP 500 with the error message as its entity.
+    FakeJobScheduleRequest request = newScheduleRequest();
+    request.setJobState( JobState.PAUSED );
+    Response errorResponse = newResponse( Response.Status.INTERNAL_SERVER_ERROR, "input file not found" );
+    when( mockSchedulerResource.createJob( request ) ).thenReturn( errorResponse );
+
+    Assert.assertSame( errorResponse, scheduleImportUtil.createSchedulerJob( mockSchedulerResource, request ) );
+    verify( mockSchedulerResource, never() ).pauseJob( ArgumentMatchers.any( IJobRequest.class ) );
+  }
+
+  @Test
+  public void testDoImportFailedCreationOfAPausedScheduleReportsTheServerError() throws Exception {
+    // The creation error must reach the import log instead of being replaced by a failure to pause a job whose id is
+    // that error message.
+    FakeJobScheduleRequest request = newScheduleRequest();
+    request.setJobState( JobState.PAUSED );
+    Response errorResponse = newResponse( Response.Status.INTERNAL_SERVER_ERROR, "input file not found" );
+    when( mockSchedulerResource.createJob( request ) ).thenReturn( errorResponse );
+    doThrow( new RuntimeException( "no job with that id" ) ).when( mockSchedulerResource )
+      .pauseJob( ArgumentMatchers.any( IJobRequest.class ) );
+
+    doImport( false, false, request );
+
+    verify( mockSchedulerResource, never() ).pauseJob( ArgumentMatchers.any( IJobRequest.class ) );
+    verify( mockLogger ).error( Messages.getInstance()
+      .getString( "SolutionImportHandler.ERROR_IMPORTING_SCHEDULE", "TestJob", "input file not found" ) );
+    assertImportedIds();
+  }
+
+  @Test
   public void testCreateSchedulerJobPausedStateNullSchedulerReturnsNullWithoutPausing() throws Exception {
     FakeJobScheduleRequest request = newScheduleRequest();
     request.setJobState( JobState.PAUSED );

@@ -433,8 +433,10 @@ public class ScheduleImportUtil implements IImportHelper {
       return null;
     }
     Response rs = (Response) scheduler.createJob( jobScheduleRequest );
-    // Only a job that was actually created, and so has an id, can be paused.
-    if ( jobScheduleRequest.getJobState() != JobState.NORMAL && rs != null && rs.getEntity() != null ) {
+    // Only a job that was actually created, and so has an id, can be paused. A failed creation also carries an entity,
+    // its error message, which must not be mistaken for a job id.
+    if ( jobScheduleRequest.getJobState() != JobState.NORMAL && rs != null
+      && rs.getStatus() == Response.Status.OK.getStatusCode() && rs.getEntity() != null ) {
       IJobRequest jobRequest = getScheduler().createJobRequest();
       jobRequest.setJobId( rs.getEntity().toString() );
       scheduler.pauseJob( jobRequest );
