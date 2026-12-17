@@ -159,6 +159,48 @@ public class JobParamsAdapterTest {
   }
 
   @Test
+  public void testMarshal_LegacyPreferenceIgnoresStoredMapInnerVariable() throws Exception {
+    String propertyName = "KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES";
+    String originalValue = System.getProperty( propertyName );
+    try {
+      System.setProperty( propertyName, "true" );
+      Map<String, Object> dataMap = new HashMap<>();
+      dataMap.put( "options", Map.of( "VariableTest", "/data/stored" ) );
+      dataMap.put( "variables", Map.of( "VariableTest", "" ) );
+
+      JobParams result = new JobParamsAdapter().marshal( dataMap );
+
+      assertJobParamArrayEquals( "", createJobParams( new JobParam[]{
+        createJobParam( "VariableTest", "" )
+      } ).jobParams, result.jobParams );
+    } finally {
+      restoreSystemProperty( propertyName, originalValue );
+    }
+  }
+
+  @Test
+  public void testMarshal_LegacyPreferenceKeepsMapInnerValuesWhenContainerNameMatchesVariable() throws Exception {
+    String propertyName = "KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES";
+    String originalValue = System.getProperty( propertyName );
+    try {
+      System.setProperty( propertyName, "true" );
+      Map<String, Object> dataMap = new HashMap<>();
+      dataMap.put( "VariableTest", Map.of( "unrelated", "value" ) );
+      dataMap.put( "variables", Map.of( "VariableTest", "" ) );
+
+      JobParams result = new JobParamsAdapter().marshal( dataMap );
+      Arrays.sort( result.jobParams, new JobParamWholeComparator() );
+
+      assertJobParamArrayEquals( "", createJobParams( new JobParam[]{
+        createJobParam( "VariableTest", "" ),
+        createJobParam( "unrelated", "value" )
+      } ).jobParams, result.jobParams );
+    } finally {
+      restoreSystemProperty( propertyName, originalValue );
+    }
+  }
+
+  @Test
   public void testMarshalMultiValue() throws Exception {
     JobParamsAdapter adapter = new JobParamsAdapter();
 

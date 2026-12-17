@@ -72,16 +72,20 @@ public class JobParamsAdapter extends XmlAdapter<JobParams, Map<String, Object>>
     rootEntries( source )
         .filter( entry -> !isDeferredPriorityMap( entry ) )
         .filter( entry -> isCollectionMapOrArray( entry.getValue() ) )
-        .filter( entry -> !storedVariableNamesToIgnore.contains( entry.getKey() ) )
-        .forEach( entry -> emitCollectionOrMapEntry( entry, params, emittedNames ) );
+        .filter( entry -> entry.getValue() instanceof Map
+          || !storedVariableNamesToIgnore.contains( entry.getKey() ) )
+        .forEach( entry -> emitCollectionOrMapEntry(
+          entry, params, emittedNames, storedVariableNamesToIgnore ) );
   }
 
   private void emitCollectionOrMapEntry( Map.Entry<String, Object> entry, Collection<JobParam> params,
-                                          Set<String> emittedNames ) {
+                                          Set<String> emittedNames, Set<String> storedVariableNamesToIgnore ) {
     if ( entry.getValue() instanceof Map ) {
       // For non-deferred Map entries: respect emittedNames per inner key to avoid
       // re-emitting a key that was already produced by a higher-priority pass.
-      flattenEntryValues( entry ).forEach( jobParam -> emitIfAbsent( jobParam, params, emittedNames ) );
+      flattenEntryValues( entry )
+          .filter( jobParam -> jobParam == null || !storedVariableNamesToIgnore.contains( jobParam.name ) )
+          .forEach( jobParam -> emitIfAbsent( jobParam, params, emittedNames ) );
     } else {
       // For Collection and Array entries: emit ALL values to support multi-value params.
       // Mark the outer key as emitted afterward to prevent lower-priority maps from
