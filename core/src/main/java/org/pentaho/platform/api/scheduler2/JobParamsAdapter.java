@@ -34,11 +34,13 @@ public class JobParamsAdapter extends XmlAdapter<JobParams, Map<String, Object>>
   public JobParams marshal( Map<String, Object> v ) throws Exception {
     ArrayList<JobParam> params = new ArrayList<>();
     Set<String> emittedNames = new HashSet<>();
+    Set<String> storedVariableNamesToIgnore =
+      ScheduleVariableOverridePolicy.getStoredVariableNamesToIgnore( v );
 
     // Pass 1: root-level single values — highest priority.
-    addRootScalarValues( v, params, emittedNames );
+    addRootScalarValues( v, params, emittedNames, storedVariableNamesToIgnore );
     // Pass 2: root-level collections, maps, and arrays.
-    addRootCollectionMapAndArrayValues( v, params, emittedNames );
+    addRootCollectionMapAndArrayValues( v, params, emittedNames, storedVariableNamesToIgnore );
     // Pass 3: "parameters" map — lower priority than any root-level value.
     addNamedMapValues( v.get( PARAMETERS ), params, emittedNames );
     // Pass 4: "variables" map — lowest priority.
@@ -49,11 +51,13 @@ public class JobParamsAdapter extends XmlAdapter<JobParams, Map<String, Object>>
     return jobParams;
   }
 
-  private void addRootScalarValues( Map<String, Object> source, Collection<JobParam> params, Set<String> emittedNames ) {
+  private void addRootScalarValues( Map<String, Object> source, Collection<JobParam> params, Set<String> emittedNames,
+                                    Set<String> storedVariableNamesToIgnore ) {
     // Emit root-level scalar values first so they win over parameters and variables.
     rootEntries( source )
         .filter( entry -> !isDeferredPriorityMap( entry ) )
         .filter( entry -> !isCollectionMapOrArray( entry.getValue() ) )
+        .filter( entry -> !storedVariableNamesToIgnore.contains( entry.getKey() ) )
         .forEach( entry -> {
           emittedNames.add( entry.getKey() );
           params.add( toJobParam( entry.getKey(), entry.getValue() ) );
@@ -62,11 +66,13 @@ public class JobParamsAdapter extends XmlAdapter<JobParams, Map<String, Object>>
 
   @SuppressWarnings( "unchecked" )
   private void addRootCollectionMapAndArrayValues( Map<String, Object> source, Collection<JobParam> params,
-                                                    Set<String> emittedNames ) {
+                                                    Set<String> emittedNames,
+                                                    Set<String> storedVariableNamesToIgnore ) {
     // Emit root-level multi-value structures after scalar roots, but before parameters and variables.
     rootEntries( source )
         .filter( entry -> !isDeferredPriorityMap( entry ) )
         .filter( entry -> isCollectionMapOrArray( entry.getValue() ) )
+        .filter( entry -> !storedVariableNamesToIgnore.contains( entry.getKey() ) )
         .forEach( entry -> emitCollectionOrMapEntry( entry, params, emittedNames ) );
   }
 
